@@ -220,7 +220,7 @@ impl File {
                 ResponseOptions::new().with_allow_async(true),
             )
             .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(std::io::Error::other)?;
 
         tracing::debug!("Flushed {}.", self.handle.name());
         Ok(())

@@ -47,7 +47,7 @@ impl Share {
                 let resource = self
                     .inner
                     .runtime
-                    .open_metadata_resource(path.as_str(), options.write)
+                    .open_metadata_resource(path.as_create_name(), options.write)
                     .await?;
                 self.record_resource_open();
                 Ok(match resource {

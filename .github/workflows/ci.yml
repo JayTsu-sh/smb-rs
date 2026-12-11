@@ -30,6 +30,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check Rust workspace without a Python interpreter
+        env:
+          PYO3_PYTHON: /no-python-interpreter
+        run: cargo check --locked --workspace
+
       - name: Lint all targets and features
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 

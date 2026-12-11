@@ -70,7 +70,7 @@ pub(crate) enum OpenMode {
     Overwrite,
 }
 
-/// Access an open of an existing file requests on top of `GENERIC_READ`.
+/// Access an open of an existing file requests.
 ///
 /// Read access is all that reading the data, its metadata, and its Previous
 /// Versions need. Everything else is opt-in, so a read-only account can read
@@ -78,6 +78,8 @@ pub(crate) enum OpenMode {
 /// reading, and a long-lived read handle holds no write or delete access.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FileAccess {
+    /// Omit the default `GENERIC_READ` for handles that only mutate metadata.
+    pub(crate) omit_read: bool,
     /// `GENERIC_WRITE`: writing and flushing through the handle.
     pub(crate) write: bool,
     /// `DELETE`: delete-on-close disposition and rename through the handle.
@@ -434,6 +436,7 @@ impl RuntimeShare {
         persistent_timeout_millis: Option<u32>,
     ) -> crate::Result<RuntimeFile> {
         let mut args = file_create_args(mode, access);
+        args.options.set_non_directory_file(true);
         if let Some(timeout) = persistent_timeout_millis {
             args = args.with_durable(crate::resource::DurableOpenRequest::persistent(
                 timeout,
@@ -516,7 +519,7 @@ fn file_create_args(mode: OpenMode, access: FileAccess) -> FileCreateArgs {
         }
         OpenMode::OpenExisting => FileCreateArgs::make_open_existing(
             FileAccessMask::new()
-                .with_generic_read(true)
+                .with_generic_read(!access.omit_read)
                 .with_generic_write(access.write)
                 .with_delete(access.delete)
                 .with_file_write_attributes(access.write_attributes),
@@ -1253,10 +1256,19 @@ mod tests {
                     write: true,
                     delete: true,
                     write_attributes: true,
+                    ..FileAccess::default()
                 },
                 read.with_generic_write(true)
                     .with_delete(true)
                     .with_file_write_attributes(true),
+            ),
+            (
+                FileAccess {
+                    omit_read: true,
+                    delete: true,
+                    ..FileAccess::default()
+                },
+                FileAccessMask::new().with_delete(true),
             ),
         ] {
             let args = file_create_args(OpenMode::OpenExisting, access);
@@ -1277,6 +1289,7 @@ mod tests {
                     write: true,
                     delete: true,
                     write_attributes: true,
+                    ..FileAccess::default()
                 },
             ] {
                 let args = file_create_args(mode, access);
