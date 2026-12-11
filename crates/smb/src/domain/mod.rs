@@ -380,12 +380,20 @@ impl FileOpenOptions {
         Self {
             mode,
             access: FileAccess {
+                omit_read: false,
                 write: false,
                 delete: false,
                 write_attributes: false,
             },
             persistent_timeout_millis: None,
         }
+    }
+
+    /// Controls the default `GENERIC_READ` access on an existing file.
+    /// Disable it when only rename or deletion is needed via [`Self::delete`].
+    pub const fn read(mut self, read: bool) -> Self {
+        self.access.omit_read = !read;
+        self
     }
 
     /// Also requests `GENERIC_WRITE`, which writing ([`File::write_at`],

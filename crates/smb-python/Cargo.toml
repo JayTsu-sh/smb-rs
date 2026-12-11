@@ -1,0 +1,22 @@
+[package]
+name = "smb-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+extension-module = ["dep:bytes", "dep:pyo3", "pyo3/extension-module", "dep:smb", "dep:tokio"]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+pyo3 = { version = "0.29", features = ["abi3-py311"], optional = true }
+smb = { workspace = true, features = ["sign", "encrypt"], optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"], optional = true }

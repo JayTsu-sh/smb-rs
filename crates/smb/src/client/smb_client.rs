@@ -1,6 +1,6 @@
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
-use smb_transport::utils::TransportUtils;
+use smb_transport::{TransportError, utils::TransportUtils};
 use tokio::sync::RwLock;
 
 use crate::connection::{Connection, ConnectionConfig};
@@ -25,7 +25,28 @@ impl Client {
     }
 
     pub async fn connect(&self, server: &str) -> crate::Result<Arc<Connection>> {
-        let server_address = TransportUtils::parse_socket_address(server)?;
+        let endpoint = server.to_owned();
+        let addresses = tokio::task::spawn_blocking(move || {
+            TransportUtils::resolve_socket_addresses(&endpoint)
+        })
+        .await??;
+        let mut addresses = addresses.into_iter().peekable();
+        while let Some(address) = addresses.next() {
+            match self.connect_address(server, address).await {
+                Err(crate::Error::TransportError(
+                    TransportError::IoError(_) | TransportError::Timeout(_),
+                )) if addresses.peek().is_some() => {}
+                result => return result,
+            }
+        }
+        Err(TransportError::InvalidAddress(server.to_owned()).into())
+    }
+
+    async fn connect_address(
+        &self,
+        server: &str,
+        server_address: std::net::SocketAddr,
+    ) -> crate::Result<Arc<Connection>> {
         let address = server_address.ip();
         if let Some(connection) = self.connections.read().await.get(&address).cloned() {
             return Ok(connection);
