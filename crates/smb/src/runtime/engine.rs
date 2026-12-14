@@ -713,6 +713,15 @@ struct ActiveWrite {
     future: WriteStepFuture,
 }
 
+impl ActiveWrite {
+    fn take_progress(&mut self) -> usize {
+        let progressed = self.progressed.load(Ordering::Relaxed);
+        let bytes = progressed.saturating_sub(self.reported);
+        self.reported = progressed;
+        bytes
+    }
+}
+
 fn read_step(
     mut transport: Box<dyn SmbTransportRead>,
     maximum_frame_size: usize,
@@ -916,6 +925,22 @@ async fn owner_task(
     let mut fatal = None;
 
     loop {
+        if let Some(active) = active_write.as_mut() {
+            let bytes = active.take_progress();
+            if bytes > 0 {
+                process_io(
+                    IoEvent::WriteProgress {
+                        key: active.key,
+                        bytes,
+                    },
+                    &mut authority,
+                    &event_tx,
+                    config.emit_events,
+                    &mut fatal,
+                )
+                .await;
+            }
+        }
         // Drain only transport reads that are already ready. This gives the
         // transform stage up to one portable CMAC lane set without waiting
         // for another frame or adding a coalescing timer.
@@ -1012,6 +1037,7 @@ async fn owner_task(
         if let Some(command) = waiting_operation.take() {
             waiting_operation = process_operation_admission(
                 command,
+                clock.now(),
                 false,
                 &wire,
                 &mut authority,
@@ -1027,6 +1053,7 @@ async fn owner_task(
         {
             waiting_compound = process_compound_admission(
                 command,
+                clock.now(),
                 &wire,
                 &mut authority,
                 &mut send_queue,
@@ -1079,6 +1106,7 @@ async fn owner_task(
             let cmac_batch_eligible = !preparations.is_empty() || !operation_rx.is_empty();
             waiting_operation = process_operation_admission(
                 command,
+                clock.now(),
                 cmac_batch_eligible,
                 &wire,
                 &mut authority,
@@ -1096,6 +1124,7 @@ async fn owner_task(
         {
             waiting_compound = process_compound_admission(
                 command,
+                clock.now(),
                 &wire,
                 &mut authority,
                 &mut send_queue,
@@ -1125,15 +1154,18 @@ async fn owner_task(
             break;
         }
 
-        let waiting_deadline = waiting_operation.as_ref().and_then(|command| {
-            command.operation.request_deadline()?;
-            command.deadline
-        });
+        let waiting_deadline = waiting_operation
+            .as_ref()
+            .and_then(|command| command.deadline);
+        let waiting_compound_deadline = waiting_compound
+            .as_ref()
+            .and_then(|command| command.deadline);
         let deadline = authority
             .state
             .next_deadline()
             .into_iter()
             .chain(waiting_deadline)
+            .chain(waiting_compound_deadline)
             .min();
         let deadline_sleep = async {
             match deadline {
@@ -1244,9 +1276,14 @@ async fn owner_task(
                         write = Some(step.transport);
                         match step.result {
                             WriteStepResult::DeadlineBeforeSend => {
-                                authority.frame_members.remove(&key);
-                                authority.frame_cancellations.remove(&key);
                                 advance_deadlines(clock.now(), &mut authority, &mut send_queue);
+                                process_io(
+                                    IoEvent::WriteCancelled(key),
+                                    &mut authority,
+                                    &event_tx,
+                                    config.emit_events,
+                                    &mut fatal,
+                                ).await;
                             }
                             WriteStepResult::Cancelled => {
                                 process_io(
@@ -1304,9 +1341,7 @@ async fn owner_task(
                 let active = active_write
                     .as_mut()
                     .expect("notified active write must exist");
-                let progressed = active.progressed.load(Ordering::Relaxed);
-                let bytes = progressed.saturating_sub(active.reported);
-                active.reported = progressed;
+                let bytes = active.take_progress();
                 if bytes > 0
                     && process_io(
                         IoEvent::WriteProgress { key: active.key, bytes },
@@ -1332,6 +1367,7 @@ async fn owner_task(
                     let cmac_batch_eligible = !operation_rx.is_empty();
                     waiting_operation = process_operation_admission(
                         command,
+                        clock.now(),
                         cmac_batch_eligible,
                         &wire,
                         &mut authority,
@@ -1351,7 +1387,7 @@ async fn owner_task(
             }
             command = compound_rx.recv(), if !compound_rx.is_closed() && waiting_compound.is_none() && waiting_operation.is_none() && preparation_order.is_empty() => {
                 if let Some(command) = command {
-                    waiting_compound = process_compound_admission(command, &wire, &mut authority, &mut send_queue, &mut fatal).await;
+                    waiting_compound = process_compound_admission(command, clock.now(), &wire, &mut authority, &mut send_queue, &mut fatal).await;
                 }
             },
             _ = &mut deadline_sleep => {
@@ -1501,6 +1537,7 @@ async fn finish_active_write(
 #[allow(clippy::too_many_arguments)]
 async fn process_operation_admission(
     command: OperationAdmission,
+    now: MonotonicTime,
     cmac_batch_eligible: bool,
     wire: &Arc<WirePipeline>,
     authority: &mut RequestAuthority,
@@ -1509,10 +1546,11 @@ async fn process_operation_admission(
     preparations: &mut FuturesUnordered<BoxFuture<'static, PreparedOperation>>,
     preparation_order: &mut OrderedCompletionQueue<RequestKey, PreparedOperation>,
 ) -> Option<OperationAdmission> {
-    if command
-        .operation
-        .request_deadline()
-        .is_some_and(|deadline| deadline.expired())
+    if command.deadline.is_some_and(|deadline| deadline <= now)
+        || command
+            .operation
+            .request_deadline()
+            .is_some_and(|deadline| deadline.expired())
     {
         reject_expired_operation(command);
         return None;
@@ -1549,7 +1587,7 @@ async fn process_operation_admission(
             return None;
         }
     };
-    if u32::from(credit_charge) > authority.state.available_credits() {
+    if authority.state.wait_for_credit_range(credit_charge) {
         return Some(command);
     }
     if command
@@ -1685,17 +1723,21 @@ fn advance_deadlines(
 ) {
     let effects = authority.state.reduce(OwnerEvent::AdvanceTime { now });
     for effect in &effects {
-        if let OwnerEffect::ReservationRolledBack(key) = effect {
-            // A definite timeout must remove a queued packet and prevent an
-            // active packet that has yet to send a byte from reaching the wire.
-            send_queue.retain(|command| !command.members.contains(key));
-            for (frame, members) in &authority.frame_members {
-                if members.contains(key)
-                    && let Some(cancellation) = authority.frame_cancellations.get(frame)
-                {
-                    cancellation.cancel();
+        match effect {
+            OwnerEffect::ReservationRolledBack(key) => {
+                send_queue.retain(|command| !command.members.contains(key));
+                authority.early_responses.remove(key);
+            }
+            OwnerEffect::AbortUnsent(key) => {
+                for (frame, members) in &authority.frame_members {
+                    if members.contains(key)
+                        && let Some(cancellation) = authority.frame_cancellations.get(frame)
+                    {
+                        cancellation.cancel();
+                    }
                 }
             }
+            _ => {}
         }
     }
     apply_operation_effects(
@@ -1759,11 +1801,18 @@ fn finish_prepared_operation(
 
 async fn process_compound_admission(
     command: CompoundAdmission,
+    now: MonotonicTime,
     wire: &WirePipeline,
     authority: &mut RequestAuthority,
     send_queue: &mut VecDeque<WriteCommand>,
     fatal: &mut Option<RuntimeError>,
 ) -> Option<CompoundAdmission> {
+    if command.deadline.is_some_and(|deadline| deadline <= now) {
+        let _ = command
+            .acknowledge
+            .send(Err(RuntimeError::Terminal(TerminalOutcome::TimedOut)));
+        return None;
+    }
     if command.operations.is_empty() {
         let _ = command
             .acknowledge
@@ -1791,18 +1840,13 @@ async fn process_compound_admission(
         return None;
     }
 
-    let required_credits = match command
+    let charges = match command
         .operations
         .iter()
         .map(|operation| operation.credit_charge(authority.large_mtu))
-        .try_fold(0u32, |total, charge| {
-            total.checked_add(u32::from(charge?)).ok_or(
-                super::operation::OperationContractError::CreditChargeOverflow {
-                    command: smb_msg::Command::Cancel,
-                },
-            )
-        }) {
-        Ok(total) => total,
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(charges) => charges,
         Err(_) => {
             let _ = command
                 .acknowledge
@@ -1810,28 +1854,14 @@ async fn process_compound_admission(
             return None;
         }
     };
-    if required_credits > authority.state.available_credits() {
+    if !authority.state.can_reserve_all(&charges) {
         return Some(command);
     }
 
     let mut admitted = Vec::with_capacity(command.operations.len());
     let mut outgoing_messages = Vec::with_capacity(command.operations.len());
-    for operation in command.operations {
+    for (operation, credit_charge) in command.operations.into_iter().zip(charges) {
         let payload_bytes = operation.payload_bytes();
-        let credit_charge = match operation.credit_charge(authority.large_mtu) {
-            Ok(charge) => charge,
-            Err(_) => {
-                for (key, _, _) in &admitted {
-                    authority
-                        .state
-                        .reduce(OwnerEvent::PrepareFailed { key: *key });
-                }
-                let _ = command
-                    .acknowledge
-                    .send(Err(RuntimeError::Wire("credit-charge")));
-                return None;
-            }
-        };
         let effects = authority.state.reduce(OwnerEvent::Admit {
             payload_bytes,
             credit_charge,
@@ -2091,35 +2121,40 @@ async fn handle_control(
             false
         }
         ControlCommand::Cancel { key, now } => {
-            let removed_before_dispatch = if let Some(position) =
-                send_queue.iter().position(|command| command.key == key)
-                && let Some(command) = send_queue.remove(position)
+            let cancelled_members = if let Some(position) = send_queue
+                .iter()
+                .position(|command| command.members.contains(&key))
             {
-                command.cancel_before_write.cancel();
-                true
-            } else {
-                false
-            };
-            if let Some(cancellation) = authority.frame_cancellations.get(&key) {
+                let command = send_queue
+                    .remove(position)
+                    .expect("position from send queue");
+                command.members
+            } else if let Some(cancellation) = authority
+                .frame_members
+                .iter()
+                .find(|(_, members)| members.contains(&key))
+                .and_then(|(frame, _)| authority.frame_cancellations.get(frame))
+                && authority
+                    .state
+                    .request(key)
+                    .is_some_and(|request| !request.wire_committed())
+            {
                 cancellation.cancel();
-            }
-            let committed = authority
-                .state
-                .request(key)
-                .is_some_and(|request| request.wire_committed());
-            if removed_before_dispatch
-                || committed
-                || !authority.frame_cancellations.contains_key(&key)
-            {
-                let effects = authority.state.reduce(OwnerEvent::Cancel { key, now });
+                authority.deferred_cancellations.entry(key).or_insert(now);
+                return false;
+            } else {
+                Arc::from([key])
+            };
+            for member in cancelled_members.iter().copied() {
+                let effects = authority
+                    .state
+                    .reduce(OwnerEvent::Cancel { key: member, now });
                 apply_operation_effects(
                     &effects,
                     &mut authority.operation_pending,
                     &mut authority.preparation_cancellations,
                 );
                 apply_owner_effects(effects, &mut authority.terminals);
-            } else {
-                authority.deferred_cancellations.entry(key).or_insert(now);
             }
             false
         }
@@ -2223,10 +2258,9 @@ fn finish_prepared_inbound(
         }
     };
     for message in messages {
-        let key = RequestKey::new(
-            authority.state.generation(),
-            message.message.header.message_id,
-        );
+        let key = authority
+            .state
+            .key_for_message_id(message.message.header.message_id);
         if authority.operation_pending.contains_key(&key) {
             process_decoded_response(message, authority, fatal);
         } else if key.message_id == u64::MAX {
@@ -2263,18 +2297,24 @@ async fn process_io(
     let runtime_event = match event {
         IoEvent::Inbound(_) => unreachable!("inbound frames are prepared before owner processing"),
         IoEvent::WriteCancelled(key) => {
-            let now = authority
-                .deferred_cancellations
-                .remove(&key)
-                .unwrap_or(MonotonicTime::ZERO);
             let members = authority
                 .frame_members
                 .remove(&key)
                 .unwrap_or_else(|| Arc::from([key]));
             for member in members.iter().copied() {
+                let now = authority
+                    .deferred_cancellations
+                    .remove(&member)
+                    .unwrap_or(MonotonicTime::ZERO);
                 let effects = authority
                     .state
                     .reduce(OwnerEvent::Cancel { key: member, now });
+                // The transport returned without writing a byte. The
+                // range can now be handed to a new reservation.
+                authority
+                    .state
+                    .reduce(OwnerEvent::WriteAborted { key: member });
+                authority.early_responses.remove(&member);
                 apply_operation_effects(
                     &effects,
                     &mut authority.operation_pending,
@@ -2296,15 +2336,17 @@ async fn process_io(
                     key: member,
                     event: RequestProgress::WriteProgress { bytes },
                 });
-            }
-            if let Some(now) = authority.deferred_cancellations.remove(&key) {
-                let effects = authority.state.reduce(OwnerEvent::Cancel { key, now });
-                apply_operation_effects(
-                    &effects,
-                    &mut authority.operation_pending,
-                    &mut authority.preparation_cancellations,
-                );
-                apply_owner_effects(effects, &mut authority.terminals);
+                if let Some(now) = authority.deferred_cancellations.remove(&member) {
+                    let effects = authority
+                        .state
+                        .reduce(OwnerEvent::Cancel { key: member, now });
+                    apply_operation_effects(
+                        &effects,
+                        &mut authority.operation_pending,
+                        &mut authority.preparation_cancellations,
+                    );
+                    apply_owner_effects(effects, &mut authority.terminals);
+                }
             }
             Some(RuntimeEvent::WriteProgress { key, bytes })
         }
@@ -2318,15 +2360,17 @@ async fn process_io(
                     key: member,
                     event: RequestProgress::WriteComplete,
                 });
-            }
-            if let Some(now) = authority.deferred_cancellations.remove(&key) {
-                let effects = authority.state.reduce(OwnerEvent::Cancel { key, now });
-                apply_operation_effects(
-                    &effects,
-                    &mut authority.operation_pending,
-                    &mut authority.preparation_cancellations,
-                );
-                apply_owner_effects(effects, &mut authority.terminals);
+                if let Some(now) = authority.deferred_cancellations.remove(&member) {
+                    let effects = authority
+                        .state
+                        .reduce(OwnerEvent::Cancel { key: member, now });
+                    apply_operation_effects(
+                        &effects,
+                        &mut authority.operation_pending,
+                        &mut authority.preparation_cancellations,
+                    );
+                    apply_owner_effects(effects, &mut authority.terminals);
+                }
             }
             authority.frame_cancellations.remove(&key);
             Some(RuntimeEvent::WriteComplete { key })
@@ -2373,10 +2417,9 @@ fn process_decoded_response(
     authority: &mut RequestAuthority,
     fatal: &mut Option<RuntimeError>,
 ) {
-    let key = RequestKey::new(
-        authority.state.generation(),
-        message.message.header.message_id,
-    );
+    let key = authority
+        .state
+        .key_for_message_id(message.message.header.message_id);
     // An NTSTATUS the enum does not model is not a wire fault: the server may answer with any
     // status, and a late `STATUS_FILE_CLOSED` for a cancelled QUERY_DIRECTORY used to take the
     // whole connection down (issue #75). `ResponsePolicy::accepts_wire_status` admits it under

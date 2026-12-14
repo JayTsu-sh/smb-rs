@@ -1277,3 +1277,211 @@ mod negotiate_context_tests {
         assert!(contexts.is_empty());
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod live_credit_rollback {
+    use super::*;
+    use crate::{
+        client::UncPath,
+        clock::RequestDeadline,
+        resource::{File, FileCreateArgs, file::FileOperationOptions},
+    };
+    use bytes::Bytes;
+    use smb_fscc::FileAttributes;
+    use smb_msg::{Command, CreateOptions};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Default)]
+    struct WriteGate {
+        blocked: AtomicBool,
+        attempts: Mutex<Vec<(u64, u16)>>,
+    }
+
+    struct GatedTcp(TcpTransport, Arc<WriteGate>);
+
+    impl SmbTransportRead for GatedTcp {
+        fn receive_exact<'a>(
+            &'a mut self,
+            out: &'a mut [u8],
+        ) -> BoxFuture<'a, smb_transport::error::Result<()>> {
+            self.0.receive_exact(out)
+        }
+    }
+
+    impl SmbTransportWrite for GatedTcp {
+        fn send_raw<'a>(
+            &'a mut self,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, smb_transport::error::Result<()>> {
+            self.0.send_raw(data)
+        }
+    }
+
+    struct GatedWrite(Box<dyn SmbTransportWrite>, Arc<WriteGate>);
+
+    impl SmbTransportWrite for GatedWrite {
+        fn send_raw<'a>(
+            &'a mut self,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, smb_transport::error::Result<()>> {
+            self.0.send_raw(data)
+        }
+
+        fn send_with_progress<'a>(
+            &'a mut self,
+            frame: &'a SendFrame,
+            progress: &'a mut (dyn FnMut(usize) + Send),
+        ) -> BoxFuture<'a, smb_transport::error::Result<()>> {
+            async move {
+                if self.1.blocked.load(Ordering::Relaxed) {
+                    let header = &frame.segments()[0];
+                    assert_eq!(
+                        u16::from_le_bytes(header[12..14].try_into().unwrap()),
+                        Command::Write as u16
+                    );
+                    let charge = u16::from_le_bytes(header[6..8].try_into().unwrap());
+                    let id = u64::from_le_bytes(header[24..32].try_into().unwrap());
+                    self.1.attempts.lock().unwrap().push((id, charge));
+                    // Stay at zero transport bytes until the owner cancels us.
+                    std::future::pending::<()>().await;
+                }
+                self.0.send_with_progress(frame, progress).await
+            }
+            .boxed()
+        }
+    }
+
+    impl SmbTransport for GatedTcp {
+        fn connect<'a>(
+            &'a mut self,
+            server: &'a str,
+            address: SocketAddr,
+        ) -> BoxFuture<'a, smb_transport::error::Result<()>> {
+            self.0.connect(server, address)
+        }
+
+        fn default_port(&self) -> u16 {
+            self.0.default_port()
+        }
+
+        fn split(
+            self: Box<Self>,
+        ) -> smb_transport::error::Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)>
+        {
+            let (read, write) = Box::new(self.0).split()?;
+            Ok((read, Box::new(GatedWrite(write, self.1))))
+        }
+
+        fn remote_address(&self) -> smb_transport::error::Result<SocketAddr> {
+            self.0.remote_address()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the low-credit server from python/tests/run-samba.sh"]
+    async fn repeatedly_reuse_unsent_ids_on_the_same_samba_connection() {
+        let address = std::env::var("SMB_TEST_LOW_CREDITS_ADDRESS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let user = std::env::var("SMB_TEST_USERNAME").unwrap();
+        let domain = std::env::var("SMB_TEST_DOMAIN").unwrap();
+        let password = std::env::var("SMB_TEST_PASSWORD").unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut tcp = TcpTransport::new(timeout);
+        tcp.connect("localhost", address).await.unwrap();
+        let gate = Arc::new(WriteGate::default());
+        let conn = Connection::from_transport(
+            Box::new(GatedTcp(tcp, gate.clone())),
+            "localhost",
+            Guid::generate(),
+            ConnectionConfig {
+                smb2_only_negotiate: true,
+                signing_policy: crate::SigningPolicy::Required,
+                timeout: Some(timeout),
+                credits_backlog: Some(8),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let generation = conn.observed_generation().unwrap();
+        let session = conn
+            .authenticate(sspi::AuthIdentity {
+                username: sspi::Username::parse(&format!("{domain}\\{user}")).unwrap(),
+                password: sspi::Secret::from(password),
+            })
+            .await
+            .unwrap();
+        let share = session
+            .tree_connect(&"\\\\localhost\\files".parse::<UncPath>().unwrap())
+            .await
+            .unwrap();
+        let name = format!("credit-rollback-{}", Guid::generate());
+        let args = FileCreateArgs::make_create_new(FileAttributes::new(), CreateOptions::new());
+        let file: File = share
+            .create(&name, &args)
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap_or_else(|(error, _)| panic!("{error}"));
+
+        gate.blocked.store(true, Ordering::Relaxed);
+        for _ in 0..12 {
+            let deadline =
+                RequestDeadline::new(std::time::Instant::now() + Duration::from_millis(250));
+            let result = tokio::time::timeout(
+                timeout,
+                file.write_block_zc_with_options(
+                    Bytes::from(vec![b'x'; 128 * 1024]),
+                    0,
+                    None,
+                    FileOperationOptions {
+                        request_deadline: Some(deadline),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::OperationTimeout(..)), "{error:?}");
+            assert!(!error.outcome_unknown());
+        }
+        gate.blocked.store(false, Ordering::Relaxed);
+        {
+            let attempts = gate.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 12);
+            assert_eq!(attempts[0].1, 2);
+            assert!(
+                attempts.iter().all(|attempt| *attempt == attempts[0]),
+                "{attempts:?}"
+            );
+        }
+        let empty = file
+            .read_block_bytes_with_options(1, 0, None, false, Default::default())
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        let payload = Bytes::from_static(b"credit window still works");
+        assert_eq!(
+            file.write_block_zc_with_options(payload.clone(), 0, None, Default::default())
+                .await
+                .unwrap(),
+            payload.len()
+        );
+        let data = file
+            .read_block_bytes_with_options(payload.len() as u32, 0, None, false, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(data, payload);
+        assert_eq!(conn.observed_generation(), Some(generation));
+        file.handle.close().await.unwrap();
+        share.disconnect().await.unwrap();
+        session.logoff().await.unwrap();
+        conn.close().await.unwrap();
+    }
+}

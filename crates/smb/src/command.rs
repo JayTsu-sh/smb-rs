@@ -2,7 +2,7 @@ use bytes::Bytes;
 use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, Status};
 use tokio_util::sync::CancellationToken;
 
-use crate::clock::RequestDeadline;
+use crate::{clock::RequestDeadline, runtime::RequestKey};
 
 #[derive(Debug)]
 pub struct CommandRequest {
@@ -108,15 +108,14 @@ impl CommandRequest {
 
 #[derive(Debug)]
 pub struct CommandSubmission {
-    // The message ID for the sent message.
-    pub msg_id: u64,
+    pub(crate) key: RequestKey,
     // If finalized, this is set.
     pub raw: Option<Bytes>,
 }
 
 impl CommandSubmission {
-    pub fn new(msg_id: u64, raw: Option<Bytes>) -> CommandSubmission {
-        CommandSubmission { msg_id, raw }
+    pub(crate) fn new(key: RequestKey, raw: Option<Bytes>) -> CommandSubmission {
+        CommandSubmission { key, raw }
     }
 }
 
@@ -174,9 +173,8 @@ pub struct ResponseOptions<'a> {
     /// If not set, no check will be performed.
     pub cmd: Option<Command>,
 
-    /// When receiving a message, only messages with this msg_id will be returned.
-    /// This is mostly used for async message handling, where the client is waiting for a specific message.
-    pub msg_id: u64,
+    /// Exact reservation to receive for a previously submitted request.
+    pub(crate) request_key: Option<RequestKey>,
 
     /// The channel ID to receive messages from, if any.
     pub channel_id: Option<u32>,
@@ -215,8 +213,8 @@ impl<'a> ResponseOptions<'a> {
         self
     }
 
-    pub fn with_msg_id_filter(mut self, msg_id: u64) -> Self {
-        self.msg_id = msg_id;
+    pub(crate) fn with_request_key(mut self, key: RequestKey) -> Self {
+        self.request_key = Some(key);
         self
     }
 
@@ -241,7 +239,7 @@ impl<'a> Default for ResponseOptions<'a> {
         ResponseOptions {
             status: &[Status::Success],
             cmd: None,
-            msg_id: 0,
+            request_key: None,
             allow_async: false,
             channel_id: None,
             async_cancel: None,

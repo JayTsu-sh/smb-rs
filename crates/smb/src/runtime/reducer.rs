@@ -22,11 +22,12 @@ impl GenerationId {
     }
 }
 
-/// Request identity is never meaningful without its generation.
+/// A reservation is local to a generation and survives MessageId reuse.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct RequestKey {
     pub(crate) generation: GenerationId,
     pub(crate) message_id: u64,
+    pub(crate) reservation: u64,
 }
 
 impl RequestKey {
@@ -34,6 +35,7 @@ impl RequestKey {
         Self {
             generation,
             message_id,
+            reservation: 0,
         }
     }
 }

@@ -179,7 +179,7 @@ where
             let request = self.send_setup_request(next_buf, is_final_request).await?;
 
             let response = self
-                .receive_setup_response(request.msg_id, is_final_request)
+                .receive_setup_response(request.key, is_final_request)
                 .await?;
             let message_form = response.form;
             let session_id = response.message.header.session_id;
@@ -392,7 +392,7 @@ where
 
     async fn receive_setup_response(
         &mut self,
-        for_msg_id: u64,
+        key: crate::runtime::RequestKey,
         is_final_request: bool,
     ) -> crate::Result<CommandResponse> {
         let is_auth_done = self.authenticator.is_authenticated()?;
@@ -405,7 +405,7 @@ where
 
         let roptions = ResponseOptions::new()
             .with_status(expected_status)
-            .with_msg_id_filter(for_msg_id);
+            .with_request_key(key);
 
         let channel_set_up = match self.result.as_ref() {
             Some(result) => result.channel().is_some(),

@@ -126,6 +126,11 @@ same wheel:
 bash python/tests/run-samba.sh /path/to/venv311/bin/python /path/to/venv312/bin/python
 ```
 
+Set `SMB_TEST_RUN_RUST_CREDIT_ROLLBACK=1` when running the fixture to also
+run the Rust transport regression. It parks already-admitted writes before
+any bytes are sent, then verifies reads and writes on the same Samba
+connection with eight credits.
+
 Optional environment variables exercise additional acceptance cases.
 `SMB_TEST_DOMAIN` supplies the NTLM domain, `SMB_TEST_DIRECTORY` names an
 existing empty child directory, `SMB_TEST_GUEST_URL` selects a share on a

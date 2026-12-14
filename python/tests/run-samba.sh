@@ -105,11 +105,18 @@ export SMB_TEST_URL=smb://localhost:1445/files
 export SMB_TEST_ENCRYPTED_URL=smb://localhost:1445/encrypted
 export SMB_TEST_GUEST_URL=smb://localhost:1446/guest
 export SMB_TEST_LOW_CREDITS_URL=smb://localhost:1447/files
+export SMB_TEST_LOW_CREDITS_ADDRESS=127.0.0.1:1447
 export SMB_TEST_USERNAME=daemon
 export SMB_TEST_DOMAIN=WORKGROUP
 export SMB_TEST_DIRECTORY=test-directory
 export SMB_TEST_LOCAL_SHARE_DIR="$fixture/signed/share"
 export SMB_TEST_PASSWORD="$password"
+
+if [[ ${SMB_TEST_RUN_RUST_CREDIT_ROLLBACK:-0} == 1 ]]; then
+    cargo test --locked -p smb --all-features --lib \
+        connection::live_credit_rollback::repeatedly_reuse_unsent_ids_on_the_same_samba_connection \
+        -- --ignored --exact
+fi
 
 for interpreter in "$@"; do
     "$interpreter" -c 'import platform, smb_rs; print(platform.python_version(), smb_rs.__file__)'

@@ -4,9 +4,8 @@ use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::error::{NetworkFailure, TimedOutTask};
 use crate::runtime::{
-    GenerationExit, GenerationId, ObjectKind, ObjectToken, OperationResult, RequestKey,
-    ResponsePolicy, RuntimeConfig, RuntimeError, RuntimeHandle, TerminalOutcome, TypedOperation,
-    start_generation,
+    GenerationExit, GenerationId, ObjectKind, ObjectToken, OperationResult, ResponsePolicy,
+    RuntimeConfig, RuntimeError, RuntimeHandle, TerminalOutcome, TypedOperation, start_generation,
 };
 use crate::session::SessionAndChannel;
 use crate::{Error, Result};
@@ -124,7 +123,7 @@ impl GenerationRuntime {
             .await
             .map_err(|error| self.map_runtime_error(error))?;
         Ok(CommandSubmission::new(
-            submission.key.message_id,
+            submission.key,
             submission.request_raw,
         ))
     }
@@ -189,7 +188,7 @@ impl GenerationRuntime {
             completion.await
         }
         .map_err(|error| self.map_runtime_error(error))?;
-        let submission = CommandSubmission::new(result.key.message_id, result.request_raw);
+        let submission = CommandSubmission::new(result.key, result.request_raw);
         let response = result.response;
         if !options
             .status
@@ -208,12 +207,9 @@ impl GenerationRuntime {
     }
 
     pub(crate) async fn receive(&self, options: &ResponseOptions<'_>) -> Result<CommandResponse> {
-        if options.msg_id == u64::MAX {
-            return Err(Error::InvalidArgument(
-                "Message ID -1 is not valid for receive()".to_string(),
-            ));
-        }
-        let key = RequestKey::new(self.generation, options.msg_id);
+        let key = options.request_key.ok_or_else(|| {
+            Error::InvalidArgument("a submitted request is required for receive()".to_string())
+        })?;
         let wait = self.runtime.await_operation(key);
         tokio::pin!(wait);
         let result = if let Some(cancellation) = &options.async_cancel {
