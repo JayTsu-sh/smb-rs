@@ -267,9 +267,10 @@ impl Resource {
         );
         // Make sure to set DFS if required.
         msg.message.header.flags.set_dfs_operation(is_dfs);
+        msg.guard_create = true;
 
         let share = upstream.current_share_object().await?;
-        let response = upstream
+        let mut response = upstream
             .execute_for_with_replay(
                 msg,
                 ResponseOptions::new().with_allow_async(true),
@@ -281,6 +282,7 @@ impl Resource {
 
         validate_create_parent_epoch(share, upstream.current_share_object().await?)?;
 
+        let mut cleanup = std::mem::take(&mut response.create_cleanup);
         let response = response.message.content.to_create()?;
         tracing::debug!("Created file '{}', ({:?})", name, response.file_id);
 
@@ -379,6 +381,7 @@ impl Resource {
                 }
             }
         };
+        cleanup.disarm();
         Ok(resource)
     }
 

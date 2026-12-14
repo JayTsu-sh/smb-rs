@@ -9,6 +9,8 @@ pub struct CommandRequest {
     pub message: PlainRequest,
 
     pub return_raw_data: bool,
+    /// Keep a CLOSE obligation until the successful CREATE response is claimed.
+    pub(crate) guard_create: bool,
 
     /// Zero-copy write data. Stored as `Bytes` for cheap clone without copying.
     pub additional_data: Option<Bytes>,
@@ -63,6 +65,7 @@ impl CommandRequest {
         CommandRequest {
             message: PlainRequest::new(content),
             return_raw_data: false,
+            guard_create: false,
             additional_data: None,
             channel_id: None,
             security: None,
@@ -119,6 +122,37 @@ impl CommandSubmission {
     }
 }
 
+/// A successful CREATE belongs to this response until a resource takes it.
+#[derive(Default)]
+pub(crate) struct CreateCleanup(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl CreateCleanup {
+    pub(crate) fn arm(&mut self, close: impl FnOnce() + Send + Sync + 'static) {
+        self.0 = Some(Box::new(close));
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::fmt::Debug for CreateCleanup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreateCleanup")
+            .field("armed", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl Drop for CreateCleanup {
+    fn drop(&mut self) {
+        if let Some(close) = self.0.take() {
+            close();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CommandResponse {
     pub message: PlainResponse,
@@ -128,11 +162,17 @@ pub struct CommandResponse {
 
     // How did the message arrive?
     pub form: MessageForm,
+    pub(crate) create_cleanup: CreateCleanup,
 }
 
 impl CommandResponse {
     pub fn new(message: PlainResponse, raw: Bytes, form: MessageForm) -> CommandResponse {
-        CommandResponse { message, raw, form }
+        CommandResponse {
+            message,
+            raw,
+            form,
+            create_cleanup: CreateCleanup::default(),
+        }
     }
 }
 

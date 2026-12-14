@@ -10,13 +10,14 @@ use super::state::{
 };
 use super::wire::WirePipeline;
 use crate::clock::{Clock, MonotonicTime};
+use crate::command::CommandRequest;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::error::NetworkFailure;
 use crate::session::SessionAndChannel;
 use futures_core::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use smb_msg::ResponseContent;
+use smb_msg::{CloseRequest as SmbCloseRequest, FileId, RequestContent, ResponseContent, Status};
 use smb_transport::{
     SendFrame, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError, TransportFrame,
 };
@@ -567,6 +568,7 @@ struct OperationPending {
     acknowledge: Option<OperationAcknowledgement>,
     response: ResponsePolicy,
     io_length: Option<u32>,
+    create_close: Option<(CommandRequest, ObjectToken)>,
     replay: ReplayPolicy,
     request_raw: Option<bytes::Bytes>,
     terminal: Option<oneshot::Sender<Result<OperationResult, RuntimeError>>>,
@@ -575,8 +577,36 @@ struct OperationPending {
     caller_completed: bool,
 }
 
+#[derive(Clone)]
+struct OrphanCloses {
+    commands: mpsc::Sender<TypedOperation>,
+    overflow: CancellationToken,
+}
+
+impl OrphanCloses {
+    fn new(capacity: usize) -> (Self, mpsc::Receiver<TypedOperation>) {
+        let (commands, receiver) = mpsc::channel(capacity.max(1));
+        (
+            Self {
+                commands,
+                overflow: CancellationToken::new(),
+            },
+            receiver,
+        )
+    }
+
+    fn submit(self, operation: TypedOperation) {
+        // On a full cleanup queue the generation must be retired so the
+        // server releases the handle. A closed queue is already retiring.
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.commands.try_send(operation) {
+            self.overflow.cancel();
+        }
+    }
+}
+
 struct RequestAuthority {
     state: GenerationState,
+    orphan_closes: OrphanCloses,
     objects: ObjectRegistry,
     terminals: HashMap<RequestKey, oneshot::Sender<Result<TerminalOutcome, RuntimeError>>>,
     operation_pending: HashMap<RequestKey, OperationPending>,
@@ -897,7 +927,12 @@ async fn owner_task(
     let mut read_panicked = false;
     let mut write_panicked = false;
 
+    let (orphan_closes, mut orphan_close_rx) = OrphanCloses::new(config.admission_capacity);
+    let close_overflow = orphan_closes.overflow.clone();
+    let mut orphan_close_results =
+        FuturesUnordered::<BoxFuture<'static, Result<(), RuntimeError>>>::new();
     let mut authority = RequestAuthority {
+        orphan_closes,
         state: GenerationState::new(
             config.generation,
             config.initial_message_id,
@@ -1220,6 +1255,17 @@ async fn owner_task(
 
         tokio::select! {
             biased;
+            _ = close_overflow.cancelled() => {
+                fatal = Some(RuntimeError::Transport("abandoned-create-close-backpressure"));
+                break;
+            },
+            Some(result) = orphan_close_results.next(), if !orphan_close_results.is_empty() => {
+                if let Err(error) = result {
+                    tracing::warn!(?error, "unable to confirm CLOSE for an abandoned CREATE");
+                    fatal = Some(RuntimeError::Transport("abandoned-create-close"));
+                    break;
+                }
+            },
             command = control_rx.recv() => match command {
                 Some(command) => {
                     let close = handle_control(command, &wire, &mut authority, &mut send_queue, &mut close_request).await;
@@ -1401,6 +1447,25 @@ async fn owner_task(
                 if let Some(command) = command {
                     process_admission(command, &mut authority.state, &mut authority.terminals, &mut send_queue);
                 }
+            },
+            Some(operation) = orphan_close_rx.recv(),
+                if waiting_operations.len() < OPERATION_LOOKAHEAD
+                    && orphan_close_results.len() < config.admission_capacity.max(1) => {
+                let (acknowledge, acknowledged) = oneshot::channel();
+                let (terminal, completion) = oneshot::channel();
+                let deadline = clock.now().saturating_add(config.tombstone_drain_timeout);
+                waiting_operations.push_front(OperationAdmission {
+                    operation, deadline: Some(deadline), acknowledge, terminal: Some(terminal),
+                });
+                credit_bypasses = 0;
+                orphan_close_results.push(async move {
+                    acknowledged.await.map_err(|_| RuntimeError::OwnerTerminated)??;
+                    let response = completion.await.map_err(|_| RuntimeError::OwnerTerminated)??;
+                    match response.response.message.header.status() {
+                        Ok(Status::Success | Status::FileClosed) => Ok(()),
+                        _ => Err(RuntimeError::Wire("abandoned-create-close-status")),
+                    }
+                }.boxed());
             },
             command = operation_rx.recv(), if !operation_rx.is_closed() && waiting_operations.len() < OPERATION_LOOKAHEAD => {
                 if let Some(command) = command {
@@ -1617,10 +1682,7 @@ async fn process_operation_admission(
     };
     if authority.state.wait_for_credit_range(credit_charge) {
         let contiguous = authority.state.largest_credit_range();
-        if u32::from(credit_charge) > authority.state.available_credits()
-            || contiguous == 0
-            || !command.operation.cap_positioned_io(contiguous)
-        {
+        if contiguous == 0 || !command.operation.cap_positioned_io(contiguous) {
             return Some(command);
         }
         credit_charge = contiguous;
@@ -1659,7 +1721,26 @@ async fn process_operation_admission(
         .operation
         .request_deadline()
         .map(|deadline| deadline.at);
+    let dependency = command.operation.dependency();
     let mut outgoing = command.operation.into_outgoing();
+    let create_close = if outgoing.guard_create
+        && let Some(dependency) = dependency
+    {
+        let mut close = CommandRequest::new(RequestContent::Close(SmbCloseRequest {
+            file_id: FileId::EMPTY,
+        }));
+        close.message.header.session_id = outgoing.message.header.session_id;
+        close.message.header.tree_id = outgoing.message.header.tree_id;
+        close
+            .message
+            .header
+            .flags
+            .set_signed(outgoing.message.header.flags.signed());
+        close.security = outgoing.security.clone();
+        Some((close, dependency))
+    } else {
+        None
+    };
     outgoing.cmac_batch_eligible = cmac_batch_eligible;
     outgoing.message.header.message_id = key.message_id;
     outgoing.message.header.credit_charge = plan.credit_charge;
@@ -1687,6 +1768,7 @@ async fn process_operation_admission(
                 acknowledge: None,
                 response,
                 io_length,
+                create_close,
                 replay,
                 request_raw: request_raw.clone(),
                 terminal: command.terminal,
@@ -1716,6 +1798,7 @@ async fn process_operation_admission(
             acknowledge: Some(command.acknowledge),
             response,
             io_length,
+            create_close,
             replay,
             request_raw: None,
             terminal: command.terminal,
@@ -1965,6 +2048,7 @@ async fn process_compound_admission(
                 acknowledge: None,
                 response,
                 io_length,
+                create_close: None,
                 replay,
                 request_raw: None,
                 terminal: None,
@@ -2452,7 +2536,7 @@ fn apply_owner_effects(
 }
 
 fn process_decoded_response(
-    message: crate::command::CommandResponse,
+    mut message: crate::command::CommandResponse,
     authority: &mut RequestAuthority,
     fatal: &mut Option<RuntimeError>,
 ) {
@@ -2464,7 +2548,7 @@ fn process_decoded_response(
     // whole connection down (issue #75). `ResponsePolicy::accepts_wire_status` admits it under
     // an `Any` policy, and the caller sees the raw status on the response.
     let status = smb_msg::Status::try_from(message.message.header.status).ok();
-    let Some(pending) = authority.operation_pending.get(&key) else {
+    let Some(pending) = authority.operation_pending.get_mut(&key) else {
         *fatal = Some(RuntimeError::Wire("response-without-operation"));
         return;
     };
@@ -2511,6 +2595,20 @@ fn process_decoded_response(
     {
         *fatal = Some(RuntimeError::Wire("operation-response-contract"));
         return;
+    }
+    // Keep the close obligation with the response even if publication fails
+    // or a caller drops an already-delivered result before taking the handle.
+    if status == Some(Status::Success)
+        && let ResponseContent::Create(created) = &message.message.content
+        && let Some((mut close, dependency)) = pending.create_close.take()
+    {
+        close.message.content = RequestContent::Close(SmbCloseRequest {
+            file_id: created.file_id,
+        });
+        let closer = authority.orphan_closes.clone();
+        message.create_cleanup.arm(move || {
+            closer.submit(TypedOperation::any_status(close).with_dependency(dependency));
+        });
     }
     // Credits belong to the authenticated response header. A bad I/O
     // count cannot be delivered as a successful result to the caller.
@@ -3296,6 +3394,7 @@ mod tests {
     async fn preparation_timeout_returns_before_an_earlier_preparation_finishes() {
         let config = config();
         let mut authority = RequestAuthority {
+            orphan_closes: OrphanCloses::new(1).0,
             state: GenerationState::new(
                 config.generation,
                 config.initial_message_id,
@@ -3348,6 +3447,7 @@ mod tests {
                     acknowledge: Some(acknowledge),
                     response: operation.response_policy().clone(),
                     io_length: None,
+                    create_close: None,
                     replay: operation.replay_policy(),
                     request_raw: None,
                     terminal,
@@ -4659,6 +4759,42 @@ mod tests {
         .with_return_raw_data(return_raw);
         outgoing.security = Some(Protection::None);
         TypedOperation::any_status(outgoing)
+    }
+
+    #[tokio::test]
+    async fn positioned_write_expires_without_sending_when_no_credits_are_available() {
+        let (transport, control) = ScriptedTransport::new();
+        let clock = Arc::new(ManualClock::new());
+        let (handle, _events) = start_generation(
+            transport,
+            clock.clone(),
+            RuntimeConfig {
+                initial_credits: 0,
+                ..config()
+            },
+        );
+        let bytes = Bytes::from_static(b"waiting for credits");
+        let mut outgoing = CommandRequest::new(RequestContent::Write(smb_msg::WriteRequest::new(
+            0,
+            FileId::EMPTY,
+            smb_msg::WriteFlags::new(),
+            bytes.len() as u32,
+        )))
+        .with_additional_data(bytes);
+        outgoing.security = Some(Protection::None);
+        let operation = TypedOperation::any_status(outgoing).with_request_deadline(Some(
+            crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(5)),
+        ));
+        let deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let waiting = handle.submit_operation(operation, Some(deadline));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        clock.advance(Duration::from_secs(1)).await.unwrap();
+        assert!(matches!(
+            waiting.await,
+            Err(RuntimeError::Terminal(TerminalOutcome::TimedOut))
+        ));
+        assert!(control.captured_client_frames().is_empty());
     }
 
     #[tokio::test]

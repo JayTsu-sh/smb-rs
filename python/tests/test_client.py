@@ -45,7 +45,7 @@ def remove(client, *paths):
 
 
 @asynccontextmanager
-async def delay_reply(url, *, command=9, hold=2):
+async def delay_reply(url, *, command=9, hold=2, traffic=None):
     """Forward Samba traffic intact, withholding one successful reply."""
     upstream = urlsplit(url)
     counts = []
@@ -54,14 +54,20 @@ async def delay_reply(url, *, command=9, hold=2):
     connections = set()
 
     async def relay(reader, writer):
-        while data := await reader.read(65536):
-            writer.write(data)
+        while True:
+            header = await reader.readexactly(4)
+            data = await reader.readexactly(int.from_bytes(header, "big"))
+            if traffic is not None:
+                traffic.append(("request", data))
+            writer.writelines((header, data))
             await writer.drain()
 
     async def replies(reader, writer):
         while True:
             header = await reader.readexactly(4)
             data = await reader.readexactly(int.from_bytes(header, "big"))
+            if traffic is not None:
+                traffic.append(("response", data))
             # SMB2 Command 9 is WRITE. Its Count follows the four-byte
             # prefix of WriteResponse after the 64-byte SMB header.
             if (
@@ -299,41 +305,88 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         LOW_CREDITS_URL, "requires a Samba server restricted to 8 credits"
     )
-    async def test_write_timed_out_waiting_for_credits_has_known_outcome(self):
+    async def test_large_positioned_io_splits_to_fit_the_server_credit_limit(self):
         path = unique_path()
+        payload = bytes(range(256)) * 8192
         with connect(LOW_CREDITS_URL) as observer:
-            client = None
             try:
-                try:
-                    async with delay_reply(LOW_CREDITS_URL, hold=1) as (
-                        url,
-                        replies,
-                        _,
-                        _,
-                    ):
-                        client = await AsyncClient.connect(
-                            url,
-                            username=USERNAME,
-                            password=PASSWORD,
-                            operation_timeout=0.5,
+                async with (
+                    await AsyncClient.connect(
+                        LOW_CREDITS_URL,
+                        username=USERNAME,
+                        password=PASSWORD,
+                        operation_timeout=1,
+                    ) as client,
+                    await client.open_file(path, "x") as file,
+                ):
+                    self.assertEqual(await file.write_at(17, payload), len(payload))
+                    self.assertEqual(await file.read_at(17, len(payload)), payload)
+                    self.assertEqual((await client.stat(path)).size, 17 + len(payload))
+            finally:
+                remove(observer, path)
+
+    async def test_late_create_closes_its_file_id_on_the_same_connection(self):
+        path = unique_path()
+        traffic = []
+        with connect() as observer:
+            try:
+                async with delay_reply(URL, command=5, hold=1, traffic=traffic) as (
+                    url,
+                    _,
+                    withheld,
+                    release,
+                ):
+                    client = await AsyncClient.connect(
+                        url, username=USERNAME, password=PASSWORD, operation_timeout=0.4
+                    )
+                    try:
+                        operation = asyncio.create_task(client.open_file(path, "x"))
+                        await asyncio.wait_for(withheld.wait(), 3)
+                        with self.assertRaises(TimeoutError) as timeout:
+                            await asyncio.wait_for(operation, 3)
+                        self.assertTrue(timeout.exception.outcome_unknown)
+                        create_reply = next(
+                            data
+                            for direction, data in traffic
+                            if direction == "response"
+                            and data[:4] == b"\xfeSMB"
+                            and data[12:14] == b"\x05\0"
+                            and data[8:12] == bytes(4)
                         )
-                        file = await client.open_file(path, "x")
-                        with self.assertRaises(TimeoutError) as expired:
-                            await asyncio.wait_for(
-                                file.write_at(0, b"x" * (1024 * 1024)), 4
-                            )
-                        self.assertEqual(expired.exception.completed_bytes, 0)
-                        self.assertFalse(expired.exception.outcome_unknown)
-                        self.assertEqual(replies, [])
-                        await asyncio.wait_for(file.close(), 4)
-                        await asyncio.wait_for(client.close(), 4)
-                finally:
-                    if client is not None:
+                        file_id = create_reply[128:144]
+                        self.assertEqual(len(file_id), 16)
+                        release.set()
+
+                        async def wait_for_close():
+                            while True:
+                                close_ids = {
+                                    data[24:32]
+                                    for direction, data in traffic
+                                    if direction == "request"
+                                    and data[:4] == b"\xfeSMB"
+                                    and data[12:14] == b"\x06\0"
+                                    and data[72:88] == file_id
+                                }
+                                if any(
+                                    direction == "response"
+                                    and data[:4] == b"\xfeSMB"
+                                    and data[8:12] == bytes(4)
+                                    and data[12:14] == b"\x06\0"
+                                    and data[24:32] in close_ids
+                                    for direction, data in traffic
+                                ):
+                                    return
+                                await asyncio.sleep(0.01)
+
+                        await asyncio.wait_for(wait_for_close(), 2)
+                        self.assertIn(path, await client.listdir())
+                        self.assertEqual(observer.stat(path).size, 0)
+                    finally:
+                        release.set()
                         try:
-                            await asyncio.wait_for(client.close(), 5)
+                            await client.close()
                         except SmbCloseError:
                             pass
-                self.assertEqual(observer.stat(path).size, 0)
             finally:
                 remove(observer, path)
 
