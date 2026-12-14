@@ -9,8 +9,10 @@ use crate::{
     command::{CommandRequest, CommandResponse},
 };
 use bytes::Bytes;
-use smb_msg::{Command, Status};
+use smb_msg::{Command, RequestContent, Status};
 use std::cmp::max;
+
+const CREDIT_BYTES: u32 = 65_536;
 
 use super::ObjectToken;
 use super::reducer::RequestKey;
@@ -200,7 +202,6 @@ impl TypedOperation {
         if !large_mtu {
             return Ok(1);
         }
-        const CREDIT_BYTES: u32 = 65_536;
         let command = self.response.wire_command();
         let charged = matches!(
             command,
@@ -215,6 +216,29 @@ impl TypedOperation {
         units
             .try_into()
             .map_err(|_| OperationContractError::CreditChargeOverflow { command })
+    }
+
+    /// Only the deadline-aware positioned API permits returning a shorter
+    /// chunk on purpose. Its caller can resume at the confirmed byte count.
+    pub(crate) fn cap_positioned_io(&mut self, credits: u16) -> bool {
+        if self.request_deadline.is_none() || credits == 0 {
+            return false;
+        }
+        let max_len = u32::from(credits) * CREDIT_BYTES;
+        match (
+            &mut self.outgoing.message.content,
+            &mut self.outgoing.additional_data,
+        ) {
+            (RequestContent::Read(request), _) if request.minimum_count <= max_len => {
+                request.length = request.length.min(max_len);
+            }
+            (RequestContent::Write(request), Some(bytes)) => {
+                request.length = request.length.min(max_len);
+                bytes.truncate(request.length as usize);
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(crate) fn into_outgoing(self) -> CommandRequest {
@@ -411,5 +435,36 @@ mod tests {
             TypedOperation::any_status(CommandRequest::new(RequestContent::Read(request)));
         assert_eq!(operation.credit_charge(false).unwrap(), 1);
         assert_eq!(operation.credit_charge(true).unwrap(), 16);
+    }
+}
+
+#[cfg(test)]
+mod positioned_io_chunk_tests {
+    use super::*;
+    use smb_msg::{FileId, WriteFlags, WriteRequest};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fragment_cap_shortens_write_header_and_payload_together() {
+        let bytes = Bytes::from(vec![7; 8 * CREDIT_BYTES as usize]);
+        let request = WriteRequest::new(42, FileId::EMPTY, WriteFlags::new(), bytes.len() as u32);
+        let outgoing =
+            CommandRequest::new(RequestContent::Write(request)).with_additional_data(bytes.clone());
+        let mut operation = TypedOperation::any_status(outgoing);
+        assert!(!operation.cap_positioned_io(6));
+        let mut operation = operation.with_request_deadline(Some(RequestDeadline::new(
+            Instant::now() + Duration::from_secs(5),
+        )));
+        assert!(operation.cap_positioned_io(6));
+        assert_eq!(operation.credit_charge(true).unwrap(), 6);
+        let outgoing = operation.into_outgoing();
+        let RequestContent::Write(write) = outgoing.message.content else {
+            panic!("expected a WRITE");
+        };
+        assert_eq!(write.offset, 42);
+        assert_eq!(write.length, 6 * CREDIT_BYTES);
+        let shortened = outgoing.additional_data.unwrap();
+        assert_eq!(shortened.len(), write.length as usize);
+        assert_eq!(shortened.as_ptr(), bytes.as_ptr());
     }
 }

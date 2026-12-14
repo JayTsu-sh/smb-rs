@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 const READY_OPERATION_BATCH: usize = crate::crypto::PORTABLE_CMAC_LANES;
 #[cfg(not(feature = "sign_cmac_rustcrypto"))]
 const READY_OPERATION_BATCH: usize = 1;
+const MAX_CREDIT_BYPASSES: usize = 4;
+const OPERATION_LOOKAHEAD: usize = READY_OPERATION_BATCH + MAX_CREDIT_BYPASSES;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RuntimeConfig {
@@ -919,7 +921,8 @@ async fn owner_task(
     let mut inbound_preparations = FuturesUnordered::<BoxFuture<'static, PreparedInbound>>::new();
     let mut inbound_order = OrderedCompletionQueue::default();
     let mut next_inbound_sequence = 0_u64;
-    let mut waiting_operation = None;
+    let mut waiting_operations = VecDeque::<OperationAdmission>::new();
+    let mut credit_bypasses = 0;
     let mut waiting_compound = None;
     let mut close_request = None;
     let mut fatal = None;
@@ -951,7 +954,9 @@ async fn owner_task(
             // so the response is not intentionally treated as opaque input.
             if !config.decode_unsolicited
                 && authority.operation_pending.is_empty()
-                && (!operation_rx.is_empty() || !compound_rx.is_empty())
+                && (!waiting_operations.is_empty()
+                    || !operation_rx.is_empty()
+                    || !compound_rx.is_empty())
             {
                 break;
             }
@@ -1034,21 +1039,13 @@ async fn owner_task(
                 );
             }
         }
-        if let Some(command) = waiting_operation.take() {
-            waiting_operation = process_operation_admission(
-                command,
-                clock.now(),
-                false,
-                &wire,
-                &mut authority,
-                &mut send_queue,
-                &mut fatal,
-                &mut preparations,
-                &mut preparation_order,
-            )
-            .await;
-        }
-        if preparation_order.is_empty()
+        // A compound may have let a later operation start preparation.
+        // It can still expire while that preparation is in progress.
+        let compound_expired = waiting_compound
+            .as_ref()
+            .and_then(|command: &CompoundAdmission| command.deadline)
+            .is_some_and(|deadline| deadline <= clock.now());
+        if (compound_expired || preparation_order.is_empty())
             && let Some(command) = waiting_compound.take()
         {
             waiting_compound = process_compound_admission(
@@ -1060,6 +1057,9 @@ async fn owner_task(
                 &mut fatal,
             )
             .await;
+            if waiting_compound.is_none() {
+                credit_bypasses = 0;
+            }
         }
         for _ in 0..config.control_batch.max(1) {
             match control_rx.try_recv() {
@@ -1096,15 +1096,43 @@ async fn owner_task(
                 &mut send_queue,
             );
         }
-        for _ in 0..READY_OPERATION_BATCH {
-            if waiting_operation.is_some() || waiting_compound.is_some() {
-                break;
-            }
+        while waiting_operations.len() < OPERATION_LOOKAHEAD {
             let Ok(command) = operation_rx.try_recv() else {
                 break;
             };
-            let cmac_batch_eligible = !preparations.is_empty() || !operation_rx.is_empty();
-            waiting_operation = process_operation_admission(
+            waiting_operations.push_back(command);
+        }
+
+        // Expired followers must settle even after the head has used all of
+        // its bypass allowance. The queue stays bounded and preserves order.
+        let now = clock.now();
+        let mut index = 0;
+        while index < waiting_operations.len() {
+            if waiting_operations[index]
+                .deadline
+                .is_some_and(|deadline| deadline <= now)
+                && let Some(command) = waiting_operations.remove(index)
+            {
+                reject_expired_operation(command);
+                if index == 0 && waiting_compound.is_none() {
+                    credit_bypasses = 0;
+                }
+            } else {
+                index += 1;
+            }
+        }
+
+        let mut index = 0;
+        while let Some(command) = waiting_operations.remove(index) {
+            let overtaking = index != 0 || waiting_compound.is_some();
+            if overtaking && credit_bypasses >= MAX_CREDIT_BYPASSES {
+                waiting_operations.insert(index, command);
+                break;
+            }
+            let cmac_batch_eligible = !preparations.is_empty()
+                || !waiting_operations.is_empty()
+                || !operation_rx.is_empty();
+            if let Some(command) = process_operation_admission(
                 command,
                 clock.now(),
                 cmac_batch_eligible,
@@ -1115,10 +1143,18 @@ async fn owner_task(
                 &mut preparations,
                 &mut preparation_order,
             )
-            .await;
+            .await
+            {
+                waiting_operations.insert(index, command);
+                index += 1;
+            } else if overtaking {
+                credit_bypasses += 1;
+            } else {
+                credit_bypasses = 0;
+            }
         }
         if waiting_compound.is_none()
-            && waiting_operation.is_none()
+            && waiting_operations.is_empty()
             && preparation_order.is_empty()
             && let Ok(command) = compound_rx.try_recv()
         {
@@ -1154,9 +1190,9 @@ async fn owner_task(
             break;
         }
 
-        let waiting_deadline = waiting_operation
-            .as_ref()
-            .and_then(|command| command.deadline);
+        let waiting_deadlines = waiting_operations
+            .iter()
+            .filter_map(|command| command.deadline);
         let waiting_compound_deadline = waiting_compound
             .as_ref()
             .and_then(|command| command.deadline);
@@ -1164,7 +1200,7 @@ async fn owner_task(
             .state
             .next_deadline()
             .into_iter()
-            .chain(waiting_deadline)
+            .chain(waiting_deadlines)
             .chain(waiting_compound_deadline)
             .min();
         let deadline_sleep = async {
@@ -1362,20 +1398,9 @@ async fn owner_task(
                     process_admission(command, &mut authority.state, &mut authority.terminals, &mut send_queue);
                 }
             },
-            command = operation_rx.recv(), if !operation_rx.is_closed() && waiting_operation.is_none() && waiting_compound.is_none() => {
+            command = operation_rx.recv(), if !operation_rx.is_closed() && waiting_operations.len() < OPERATION_LOOKAHEAD => {
                 if let Some(command) = command {
-                    let cmac_batch_eligible = !operation_rx.is_empty();
-                    waiting_operation = process_operation_admission(
-                        command,
-                        clock.now(),
-                        cmac_batch_eligible,
-                        &wire,
-                        &mut authority,
-                        &mut send_queue,
-                        &mut fatal,
-                        &mut preparations,
-                        &mut preparation_order,
-                    ).await;
+                    waiting_operations.push_back(command);
                 }
             },
             prepared = preparations.next(), if !preparations.is_empty() => {
@@ -1385,7 +1410,7 @@ async fn owner_task(
                     }
                 }
             }
-            command = compound_rx.recv(), if !compound_rx.is_closed() && waiting_compound.is_none() && waiting_operation.is_none() && preparation_order.is_empty() => {
+            command = compound_rx.recv(), if !compound_rx.is_closed() && waiting_compound.is_none() && waiting_operations.is_empty() && preparation_order.is_empty() => {
                 if let Some(command) = command {
                     waiting_compound = process_compound_admission(command, clock.now(), &wire, &mut authority, &mut send_queue, &mut fatal).await;
                 }
@@ -1414,7 +1439,7 @@ async fn owner_task(
     fail_waiting_admissions(&mut admission_rx, terminal_error.clone()).await;
     fail_waiting_compounds(&mut compound_rx, terminal_error.clone()).await;
     fail_waiting_operations(&mut operation_rx, terminal_error.clone()).await;
-    if let Some(command) = waiting_operation {
+    for command in waiting_operations {
         if let Some(terminal) = command.terminal {
             let _ = terminal.send(Err(terminal_error.clone()));
         }
@@ -1536,7 +1561,7 @@ async fn finish_active_write(
 
 #[allow(clippy::too_many_arguments)]
 async fn process_operation_admission(
-    command: OperationAdmission,
+    mut command: OperationAdmission,
     now: MonotonicTime,
     cmac_batch_eligible: bool,
     wire: &Arc<WirePipeline>,
@@ -1575,8 +1600,7 @@ async fn process_operation_admission(
         let _ = command.acknowledge.send(Err(error));
         return None;
     }
-    let payload_bytes = command.operation.payload_bytes();
-    let credit_charge = match command.operation.credit_charge(authority.large_mtu) {
+    let mut credit_charge = match command.operation.credit_charge(authority.large_mtu) {
         Ok(charge) => charge,
         Err(_) => {
             let error = RuntimeError::Wire("credit-charge");
@@ -1588,8 +1612,16 @@ async fn process_operation_admission(
         }
     };
     if authority.state.wait_for_credit_range(credit_charge) {
-        return Some(command);
+        let contiguous = authority.state.largest_credit_range();
+        if u32::from(credit_charge) > authority.state.available_credits()
+            || contiguous == 0
+            || !command.operation.cap_positioned_io(contiguous)
+        {
+            return Some(command);
+        }
+        credit_charge = contiguous;
     }
+    let payload_bytes = command.operation.payload_bytes();
     if command
         .operation
         .request_deadline()
@@ -2124,10 +2156,8 @@ async fn handle_control(
             let cancelled_members = if let Some(position) = send_queue
                 .iter()
                 .position(|command| command.members.contains(&key))
+                && let Some(command) = send_queue.remove(position)
             {
-                let command = send_queue
-                    .remove(position)
-                    .expect("position from send queue");
                 command.members
             } else if let Some(cancellation) = authority
                 .frame_members
@@ -4539,6 +4569,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.unresolved_requests, 0);
+    }
+
+    async fn runtime_with_fragmented_credits() -> (RuntimeHandle, Arc<ManualClock>, RuntimeEvents) {
+        let gate = GateControl::new();
+        let transport = Box::new(GatedTransport {
+            control: gate.clone(),
+            progress_before_release: false,
+        });
+        let clock = Arc::new(ManualClock::new());
+        let (handle, events) = start_generation(
+            transport,
+            clock.clone(),
+            RuntimeConfig {
+                initial_credits: 16,
+                target_credits: 16,
+                ..config()
+            },
+        );
+        handle
+            .negotiated(Arc::new(ConnectionInfo::large_mtu_test_fixture()))
+            .await
+            .unwrap();
+
+        let _blocker = handle.submit(frame(), 0, 2, None).await.unwrap();
+        gate.began.notified().await;
+        let deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let hole = handle.submit(frame(), 0, 2, Some(deadline)).await.unwrap();
+        let _middle = handle.submit(frame(), 0, 6, None).await.unwrap();
+        clock.advance(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(hole.completion().await, Ok(TerminalOutcome::TimedOut));
+
+        (handle, clock, events)
+    }
+
+    fn fragmented_read(return_raw: bool) -> TypedOperation {
+        use smb_msg::{FileId, ReadFlags, ReadRequest, RequestContent};
+        let mut outgoing = CommandRequest::new(RequestContent::Read(ReadRequest {
+            flags: ReadFlags::new(),
+            length: 8 * 65_536,
+            offset: 7,
+            file_id: FileId::default(),
+            minimum_count: 1,
+        }))
+        .with_return_raw_data(return_raw);
+        outgoing.security = Some(Protection::None);
+        TypedOperation::any_status(outgoing)
+    }
+
+    #[tokio::test]
+    async fn small_request_passes_a_head_blocked_by_fragmented_message_ids() {
+        let (handle, clock, _events) = runtime_with_fragmented_credits().await;
+        let head_deadline = clock.now().saturating_add(Duration::from_secs(2));
+        let head = handle.submit_operation(fragmented_read(false), Some(head_deadline));
+        tokio::pin!(head);
+        assert!(futures_util::poll!(&mut head).is_pending());
+
+        for expected in [12, 13, 20, 21] {
+            let small = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.submit_operation(session_setup_operation(false), None),
+            )
+            .await
+            .expect("small request must bypass the fragmented head")
+            .unwrap();
+            assert_eq!(small.key.message_id, expected);
+        }
+        assert!(futures_util::poll!(&mut head).is_pending());
+        let follower_deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let follower =
+            handle.submit_operation(session_setup_operation(false), Some(follower_deadline));
+        tokio::pin!(follower);
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        clock.advance(Duration::from_secs(1)).await.unwrap();
+        assert!(matches!(
+            follower.await,
+            Err(RuntimeError::Terminal(TerminalOutcome::TimedOut))
+        ));
+        assert!(futures_util::poll!(&mut head).is_pending());
+
+        clock.advance(Duration::from_secs(1)).await.unwrap();
+        assert!(matches!(
+            head.await,
+            Err(RuntimeError::Terminal(TerminalOutcome::TimedOut))
+        ));
+        let next = handle
+            .submit_operation(session_setup_operation(false), None)
+            .await
+            .unwrap();
+        assert_eq!(next.key.message_id, 22);
+    }
+
+    #[tokio::test]
+    async fn positioned_read_can_use_a_smaller_contiguous_credit_range() {
+        let (handle, _, _events) = runtime_with_fragmented_credits().await;
+        let read = fragmented_read(true).with_request_deadline(Some(
+            crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(5)),
+        ));
+        let submission = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.submit_operation_detached(read, None),
+        )
+        .await
+        .expect("positioned read must fit the available range")
+        .unwrap();
+        assert_eq!(submission.key.message_id, 20);
+        let raw = submission.request_raw.unwrap();
+        let request = smb_msg::PlainRequest::read(&mut Cursor::new(raw)).unwrap();
+        assert_eq!(request.header.credit_charge, 6);
+        let smb_msg::RequestContent::Read(read) = request.content else {
+            panic!("expected a READ");
+        };
+        assert_eq!(read.length, 6 * 65_536);
+        assert_eq!(read.offset, 7);
+        assert_eq!(read.minimum_count, 1);
     }
 
     #[tokio::test]

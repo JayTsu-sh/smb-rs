@@ -86,7 +86,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y samba
+      - name: Install Rust for the Samba transport regression
+        if: matrix.python-version == '3.11'
+        uses: dtolnay/rust-toolchain@stable
       - name: Test installed wheel
+        env:
+          SMB_TEST_RUN_RUST_CREDIT_ROLLBACK: ${{ matrix.python-version == '3.11' && '1' || '0' }}
         run: |
           python -m venv "$RUNNER_TEMP/smb-wheel"
           "$RUNNER_TEMP/smb-wheel/bin/python" -m pip install wheel/*.whl

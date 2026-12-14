@@ -66,3 +66,28 @@ pub struct ConnectionInfo {
     /// Preauthentication hash state, if applicable.
     pub preauth_hash: PreauthHashState,
 }
+
+#[cfg(test)]
+impl ConnectionInfo {
+    pub(crate) fn large_mtu_test_fixture() -> Self {
+        Self {
+            server_name: "test".into(),
+            negotiation: NegotiatedProperties {
+                server_guid: Guid::generate(),
+                signing_required: false,
+                caps: GlobalCapabilities::new().with_large_mtu(true),
+                max_transact_size: 1024 * 1024,
+                max_read_size: 1024 * 1024,
+                max_write_size: 1024 * 1024,
+                auth_buffer: Vec::new(),
+                signing_algo: None,
+                encryption_cipher: None,
+                compression: None,
+                dialect_rev: Dialect::Smb021,
+            },
+            dialect: DialectImpl::new(Dialect::Smb021),
+            config: Default::default(),
+            preauth_hash: Default::default(),
+        }
+    }
+}

@@ -798,6 +798,17 @@ impl GenerationState {
             && self.sequence_window.first_range(charge).is_none()
     }
 
+    pub(crate) fn largest_credit_range(&self) -> u16 {
+        self.sequence_window
+            .available
+            .iter()
+            .map(|(&first, &last)| {
+                u16::try_from(last - first).map_or(u16::MAX, |span| span.saturating_add(1))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn can_reserve_all(&self, charges: &[u16]) -> bool {
         let mut window = self.sequence_window.clone();
         charges
