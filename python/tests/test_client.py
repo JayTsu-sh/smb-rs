@@ -22,6 +22,7 @@ USERNAME = os.environ.get("SMB_TEST_USERNAME")
 PASSWORD = os.environ.get("SMB_TEST_PASSWORD")
 GUEST_URL = os.environ.get("SMB_TEST_GUEST_URL")
 ENCRYPTED_URL = os.environ.get("SMB_TEST_ENCRYPTED_URL")
+LOW_CREDITS_URL = os.environ.get("SMB_TEST_LOW_CREDITS_URL")
 DOMAIN = os.environ.get("SMB_TEST_DOMAIN")
 DIRECTORY = os.environ.get("SMB_TEST_DIRECTORY")
 LOCAL_SHARE_DIR = os.environ.get("SMB_TEST_LOCAL_SHARE_DIR")
@@ -44,8 +45,8 @@ def remove(client, *paths):
 
 
 @asynccontextmanager
-async def delay_write_reply(url, *, hold=2):
-    """Forward Samba traffic intact, withholding one successful WRITE reply."""
+async def delay_reply(url, *, command=9, hold=2):
+    """Forward Samba traffic intact, withholding one successful reply."""
     upstream = urlsplit(url)
     counts = []
     withheld = asyncio.Event()
@@ -61,15 +62,17 @@ async def delay_write_reply(url, *, hold=2):
         while True:
             header = await reader.readexactly(4)
             data = await reader.readexactly(int.from_bytes(header, "big"))
-            # Direct TCP carries one SMB frame. SMB2 Command 9 is WRITE,
-            # and the first four bytes of WriteResponse precede Count.
+            # SMB2 Command 9 is WRITE. Its Count follows the four-byte
+            # prefix of WriteResponse after the 64-byte SMB header.
             if (
-                len(data) >= 72
+                len(data) >= 64
                 and data[:4] == b"\xfeSMB"
                 and data[8:12] == bytes(4)
-                and int.from_bytes(data[12:14], "little") == 9
+                and int.from_bytes(data[12:14], "little") == command
             ):
-                counts.append(int.from_bytes(data[68:72], "little"))
+                counts.append(
+                    int.from_bytes(data[68:72], "little") if command == 9 else 0
+                )
                 if len(counts) == hold:
                     withheld.set()
                     await release.wait()
@@ -255,6 +258,117 @@ class SambaTests(unittest.TestCase):
 
 @unittest.skipUnless(URL and USERNAME and PASSWORD, "requires a Samba share")
 class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expired_write_paused_before_native_entry_is_not_sent(self):
+        path = unique_path()
+        paused, release = Event(), Event()
+        native_call = client_module._native_call
+
+        def pause_write(operation, name, call, *args):
+            if operation == "write_at" and name == path:
+                paused.set()
+                if not release.wait(5):
+                    raise RuntimeError("test did not release the write")
+            return native_call(operation, name, call, *args)
+
+        with (
+            connect() as observer,
+            patch.object(client_module, "_native_call", pause_write),
+        ):
+            try:
+                async with (
+                    await AsyncClient.connect(
+                        URL, username=USERNAME, password=PASSWORD, operation_timeout=0.2
+                    ) as client,
+                    await client.open_file(path, "x") as file,
+                ):
+                    write = asyncio.create_task(file.write_at(0, b"too late"))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(paused.wait, 2))
+                        await asyncio.sleep(0.25)
+                    finally:
+                        release.set()
+                    with self.assertRaises(TimeoutError) as expired:
+                        await write
+                    self.assertEqual(expired.exception.completed_bytes, 0)
+                    self.assertFalse(expired.exception.outcome_unknown)
+                self.assertEqual(observer.stat(path).size, 0)
+            finally:
+                release.set()
+                remove(observer, path)
+
+    @unittest.skipUnless(
+        LOW_CREDITS_URL, "requires a Samba server restricted to 8 credits"
+    )
+    async def test_write_timed_out_waiting_for_credits_has_known_outcome(self):
+        path = unique_path()
+        with connect(LOW_CREDITS_URL) as observer:
+            client = None
+            try:
+                try:
+                    async with delay_reply(LOW_CREDITS_URL, hold=1) as (
+                        url,
+                        replies,
+                        _,
+                        _,
+                    ):
+                        client = await AsyncClient.connect(
+                            url,
+                            username=USERNAME,
+                            password=PASSWORD,
+                            operation_timeout=0.5,
+                        )
+                        file = await client.open_file(path, "x")
+                        with self.assertRaises(TimeoutError) as expired:
+                            await asyncio.wait_for(
+                                file.write_at(0, b"x" * (1024 * 1024)), 4
+                            )
+                        self.assertEqual(expired.exception.completed_bytes, 0)
+                        self.assertFalse(expired.exception.outcome_unknown)
+                        self.assertEqual(replies, [])
+                        await asyncio.wait_for(file.close(), 4)
+                        await asyncio.wait_for(client.close(), 4)
+                finally:
+                    if client is not None:
+                        try:
+                            await asyncio.wait_for(client.close(), 5)
+                        except SmbCloseError:
+                            pass
+                self.assertEqual(observer.stat(path).size, 0)
+            finally:
+                remove(observer, path)
+
+    async def test_rename_acknowledged_before_close_timeout_reports_completion(self):
+        src, dst = unique_path(), unique_path()
+        with connect() as observer:
+            try:
+                with observer.open_file(src, "x") as file:
+                    file.write_at(0, b"rename data")
+                # SMB2 Command 6 is CLOSE. The preceding SET_INFO reaches
+                # the client and confirms the rename.
+                async with (
+                    delay_reply(URL, command=6, hold=1) as (url, _, withheld, release),
+                    await AsyncClient.connect(
+                        url, username=USERNAME, password=PASSWORD, operation_timeout=0.5
+                    ) as client,
+                ):
+                    try:
+                        with self.assertRaises(SmbError) as cleanup:
+                            await asyncio.wait_for(client.rename(src, dst), 4)
+                        error = cleanup.exception
+                        self.assertTrue(withheld.is_set())
+                        self.assertTrue(getattr(error, "operation_completed", False))
+                        self.assertFalse(error.outcome_unknown)
+                        self.assertEqual((error.operation, error.path), ("rename", src))
+                        self.assertIsInstance(error.cleanup_error, TimeoutError)
+                    finally:
+                        release.set()
+                with self.assertRaises(FileNotFoundError):
+                    observer.stat(src)
+                with observer.open_file(dst) as file:
+                    self.assertEqual(file.read_at(0, 20), b"rename data")
+            finally:
+                remove(observer, src, dst)
+
     async def test_close_rejects_write_paused_before_rust(self):
         for close_client in (True, False):
             with self.subTest(close_client=close_client):
@@ -393,7 +507,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
         name = unique_path()
         with connect() as observer:
             try:
-                async with delay_write_reply(URL, hold=1) as (
+                async with delay_reply(URL, hold=1) as (
                     url,
                     _,
                     withheld,
@@ -468,7 +582,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
         payload = b"abcdef0123456789" * (1536 * 1024)
         with connect() as observer:
             try:
-                async with delay_write_reply(URL) as (url, counts, withheld, release):
+                async with delay_reply(URL) as (url, counts, withheld, release):
                     client = await AsyncClient.connect(
                         url, username=USERNAME, password=PASSWORD, operation_timeout=2
                     )

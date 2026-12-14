@@ -183,6 +183,7 @@ impl File {
                         offset,
                         max_len.min(self.inner.maximum_read_size()),
                         context.remaining()?,
+                        None,
                         context.cancellation,
                         replay,
                     )
@@ -207,6 +208,7 @@ impl File {
                         offset,
                         bytes,
                         context.remaining()?,
+                        None,
                         context.cancellation,
                         replay,
                     )

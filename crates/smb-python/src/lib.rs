@@ -27,6 +27,7 @@ use smb::{
 use tokio::runtime::{Builder, Runtime};
 
 create_exception!(_native, NativeError, PyException);
+create_exception!(_native, NativeCleanupError, PyException);
 
 fn run<T: Send>(py: Python<'_>, future: impl Future<Output = T> + Send) -> PyResult<T> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
@@ -37,12 +38,41 @@ fn run<T: Send>(py: Python<'_>, future: impl Future<Output = T> + Send) -> PyRes
     Ok(py.detach(|| runtime.block_on(future)))
 }
 
-fn deadline(seconds: f64) -> PyResult<Instant> {
-    Duration::try_from_secs_f64(seconds)
-        .ok()
-        .filter(|duration| !duration.is_zero())
-        .and_then(|duration| Instant::now().checked_add(duration))
-        .ok_or_else(|| PyValueError::new_err("timeout must be a positive, finite duration"))
+#[pyclass(frozen, module = "smb_rs._native")]
+struct NativeDeadline {
+    at: Instant,
+    budget: Duration,
+}
+
+#[pymethods]
+impl NativeDeadline {
+    #[new]
+    fn new(seconds: f64) -> PyResult<Self> {
+        Duration::try_from_secs_f64(seconds)
+            .ok()
+            .filter(|budget| !budget.is_zero())
+            .and_then(|budget| {
+                Instant::now()
+                    .checked_add(budget)
+                    .map(|at| Self { at, budget })
+            })
+            .ok_or_else(|| PyValueError::new_err("timeout must be a positive, finite duration"))
+    }
+
+    fn remaining(&self) -> f64 {
+        self.at
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+    }
+}
+
+impl NativeDeadline {
+    fn check(&self, progress: Option<usize>) -> PyResult<Instant> {
+        if Instant::now() >= self.at {
+            return Err(python_error(timeout_error(), progress, false));
+        }
+        Ok(self.at)
+    }
 }
 
 fn status(error: &Error) -> Option<u32> {
@@ -101,15 +131,7 @@ async fn mutation<'a, T: 'a>(operation: Operation<'a, T>, limit: Instant) -> smb
     if Instant::now() >= limit {
         return Err(timeout_error());
     }
-    operation.deadline(limit).await.map_err(|error| {
-        // The domain deadline can fire before a request reports its terminal
-        // state. Conservatively preserve uncertainty once the mutation starts.
-        if matches!(error, Error::OperationTimeout(..)) {
-            Error::NetworkOutcomeUnknown(NetworkFailure::TimedOut)
-        } else {
-            error
-        }
-    })
+    operation.mutation_deadline(limit).await
 }
 
 fn confirmed(outcome: CloseOutcome) -> smb::Result<()> {
@@ -157,9 +179,9 @@ impl NativeClient {
         share: String,
         username: String,
         password: String,
-        timeout: f64,
+        deadline: &NativeDeadline,
     ) -> PyResult<Self> {
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         let target = ShareTarget::new(server, share)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let credentials = Credentials::ntlm(username, password);
@@ -192,10 +214,10 @@ impl NativeClient {
         py: Python<'_>,
         path: &str,
         mode: &str,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<NativeFile> {
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         let path = share_path(path)?;
         let options = match mode {
             "r" => FileOpenOptions::open_existing(),
@@ -224,10 +246,10 @@ impl NativeClient {
         &self,
         py: Python<'_>,
         path: &str,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<Vec<String>> {
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         let path = share_path(path)?;
         operation.admit(&self.admission, None, None)?;
         run(py, async {
@@ -237,7 +259,7 @@ impl NativeClient {
                 .deadline(limit)
                 .await?;
             let entries = dir.collect_entries("*").deadline(limit).await;
-            let closed = dir.close().timeout(Duration::from_secs_f64(timeout)).await;
+            let closed = dir.close().timeout(deadline.budget).await;
             let entries = entries?;
             confirmed(closed?)?;
             Ok(entries
@@ -255,10 +277,10 @@ impl NativeClient {
         &self,
         py: Python<'_>,
         path: &str,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<StatData> {
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         let path = share_path(path)?;
         operation.admit(&self.admission, None, None)?;
         run(py, async {
@@ -268,7 +290,7 @@ impl NativeClient {
                 .deadline(limit)
                 .await?;
             let metadata = resource.opened_metadata();
-            let cleanup_timeout = Duration::from_secs_f64(timeout);
+            let cleanup_timeout = deadline.budget;
             let (kind, closed) = match resource {
                 Resource::File(file) => ("file", file.close().timeout(cleanup_timeout).await),
                 Resource::Directory(dir) => {
@@ -295,14 +317,14 @@ impl NativeClient {
         src: &str,
         dst: &str,
         replace: bool,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<()> {
         let dst = share_path(dst)?;
         self.change_file(
             py,
             src,
-            timeout,
+            deadline,
             Change::Rename { dst, replace },
             &mut operation,
         )
@@ -312,10 +334,10 @@ impl NativeClient {
         &self,
         py: Python<'_>,
         path: &str,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<()> {
-        self.change_file(py, path, timeout, Change::Unlink, &mut operation)
+        self.change_file(py, path, deadline, Change::Unlink, &mut operation)
     }
 
     fn stop_admission(&self) {
@@ -349,16 +371,21 @@ enum Change {
     Unlink,
 }
 
+enum ChangeError {
+    Operation(Error),
+    Cleanup(Error),
+}
+
 impl NativeClient {
     fn change_file(
         &self,
         py: Python<'_>,
         path: &str,
-        timeout: f64,
+        deadline: &NativeDeadline,
         change: Change,
         operation: &mut NativeOperation,
     ) -> PyResult<()> {
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         let path = share_path(path)?;
         operation.admit(&self.admission, None, None)?;
         run(py, async {
@@ -369,7 +396,8 @@ impl NativeClient {
                     FileOpenOptions::open_existing().read(false).delete(true),
                 )
                 .deadline(limit)
-                .await?;
+                .await
+                .map_err(ChangeError::Operation)?;
             let result = match &change {
                 Change::Rename { dst, replace: true } => {
                     mutation(file.rename_replace(dst), limit).await
@@ -382,20 +410,27 @@ impl NativeClient {
             };
             // Always close the temporary handle, including after a rejected
             // mutation. Unlink takes effect when the server closes the file.
-            let closed = file.close().timeout(Duration::from_secs_f64(timeout)).await;
-            result?;
-            let closed = closed.and_then(confirmed);
-            if matches!(change, Change::Unlink) && closed.is_err() {
-                return Err(
-                    match closed.err().and_then(|error| error.network_failure()) {
-                        Some(cause) => Error::NetworkOutcomeUnknown(cause),
-                        None => Error::OutcomeUnknown,
-                    },
-                );
+            let cleanup_limit = Instant::now().checked_add(deadline.budget).unwrap_or(limit);
+            let closed = mutation(file.close(), cleanup_limit)
+                .await
+                .and_then(confirmed);
+            result.map_err(ChangeError::Operation)?;
+            match (change, closed) {
+                (_, Ok(())) => Ok(()),
+                (Change::Rename { .. }, Err(error)) => Err(ChangeError::Cleanup(error)),
+                (Change::Unlink, Err(error)) => Err(ChangeError::Operation(
+                    error
+                        .network_failure()
+                        .map_or(Error::OutcomeUnknown, Error::NetworkOutcomeUnknown),
+                )),
             }
-            closed
         })?
-        .map_err(|error| python_error(error, None, false))
+        .map_err(|error| match error {
+            ChangeError::Operation(error) => python_error(error, None, false),
+            ChangeError::Cleanup(error) => {
+                NativeCleanupError::new_err((python_error(error, None, false).into_value(py),))
+            }
+        })
     }
 }
 
@@ -420,11 +455,11 @@ impl NativeFile {
         py: Python<'py>,
         offset: u64,
         size: usize,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         validate_range(offset, size)?;
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         operation.admit(&self.client_admission, Some(&self.admission), None)?;
         let bytes = run(py, read(&self.file, offset, size, limit))?
             .map_err(|error| python_error(error, None, false))?;
@@ -436,11 +471,11 @@ impl NativeFile {
         py: Python<'_>,
         offset: u64,
         data: &[u8],
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<usize> {
         validate_range(offset, data.len())?;
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(Some(0))?;
         operation.admit(&self.client_admission, Some(&self.admission), Some(0))?;
         let data = Bytes::copy_from_slice(data);
         run(py, write(&self.file, offset, data, limit))?
@@ -450,10 +485,10 @@ impl NativeFile {
     fn flush(
         &self,
         py: Python<'_>,
-        timeout: f64,
+        deadline: &NativeDeadline,
         mut operation: PyRefMut<'_, NativeOperation>,
     ) -> PyResult<()> {
-        let limit = deadline(timeout)?;
+        let limit = deadline.check(None)?;
         operation.admit(&self.client_admission, Some(&self.admission), None)?;
         run(py, mutation(self.file.flush(), limit))?
             .map_err(|error| python_error(error, None, false))
@@ -468,7 +503,7 @@ impl NativeFile {
     }
 
     fn close(&self, py: Python<'_>, timeout: f64) -> PyResult<()> {
-        let limit = deadline(timeout)?;
+        let limit = NativeDeadline::new(timeout)?.at;
         run(py, mutation(self.file.close(), limit))?
             .and_then(confirmed)
             .map_err(|error| python_error(error, None, false))
@@ -534,6 +569,11 @@ async fn write(
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeError", module.py().get_type::<NativeError>())?;
+    module.add(
+        "NativeCleanupError",
+        module.py().get_type::<NativeCleanupError>(),
+    )?;
+    module.add_class::<NativeDeadline>()?;
     module.add_class::<NativeClient>()?;
     module.add_class::<NativeFile>()?;
     module.add_class::<NativeOperation>()?;

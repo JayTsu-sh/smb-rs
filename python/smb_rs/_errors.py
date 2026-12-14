@@ -52,6 +52,22 @@ class SmbTimeoutError(SmbError, TimeoutError):
     pass
 
 
+class SmbCleanupError(SmbError):
+    """The server confirmed the operation, but its handle could not be closed."""
+
+    operation_completed = True
+
+    def __init__(
+        self, operation: str, path: str | None, cleanup_error: SmbError
+    ) -> None:
+        super().__init__(
+            f"SMB {operation} succeeded but cleanup failed: {cleanup_error}",
+            operation=operation,
+            path=path,
+        )
+        self.cleanup_error = cleanup_error
+
+
 class SmbCloseError(SmbError):
     """One or more operations could not be confirmed during close."""
 

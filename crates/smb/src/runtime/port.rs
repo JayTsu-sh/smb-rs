@@ -23,6 +23,7 @@ use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
 
 use super::metadata;
+pub(crate) use crate::clock::RequestDeadline;
 use crate::{
     Error,
     client::{Client as ProtocolClient, ClientConfig as ProtocolClientConfig, UncPath},
@@ -587,6 +588,7 @@ impl RuntimePipe {
                 max_len,
                 FileOperationOptions {
                     timeout,
+                    request_deadline: None,
                     cancellation: Some(cancellation),
                     replay,
                 },
@@ -606,6 +608,7 @@ impl RuntimePipe {
                 bytes,
                 FileOperationOptions {
                     timeout,
+                    request_deadline: None,
                     cancellation: Some(cancellation),
                     replay,
                 },
@@ -626,6 +629,7 @@ impl RuntimePipe {
                 max_response,
                 FileOperationOptions {
                     timeout,
+                    request_deadline: None,
                     cancellation: Some(cancellation),
                     replay: crate::runtime::ReplayPolicy::NeverReplay,
                 },
@@ -939,6 +943,7 @@ impl RuntimeFile {
         offset: u64,
         max_len: u32,
         timeout: Option<std::time::Duration>,
+        request_deadline: Option<RequestDeadline>,
         cancellation: tokio_util::sync::CancellationToken,
         replay: crate::runtime::ReplayPolicy,
     ) -> crate::Result<Bytes> {
@@ -950,6 +955,7 @@ impl RuntimeFile {
                 false,
                 FileOperationOptions {
                     timeout,
+                    request_deadline,
                     cancellation: Some(cancellation),
                     replay,
                 },
@@ -962,6 +968,7 @@ impl RuntimeFile {
         offset: u64,
         bytes: Bytes,
         timeout: Option<std::time::Duration>,
+        request_deadline: Option<RequestDeadline>,
         cancellation: tokio_util::sync::CancellationToken,
         replay: crate::runtime::ReplayPolicy,
     ) -> crate::Result<usize> {
@@ -972,6 +979,7 @@ impl RuntimeFile {
                 None,
                 FileOperationOptions {
                     timeout,
+                    request_deadline,
                     cancellation: Some(cancellation),
                     replay,
                 },

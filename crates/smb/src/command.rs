@@ -2,6 +2,8 @@ use bytes::Bytes;
 use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, Status};
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::RequestDeadline;
+
 #[derive(Debug)]
 pub struct CommandRequest {
     pub message: PlainRequest,
@@ -195,6 +197,7 @@ pub struct ResponseOptions<'a> {
     /// A timeout for the receive operation.
     /// If not set, the default timeout of the connection is used.
     pub timeout: Option<std::time::Duration>,
+    pub(crate) request_deadline: Option<RequestDeadline>,
 }
 
 impl<'a> ResponseOptions<'a> {
@@ -243,6 +246,7 @@ impl<'a> Default for ResponseOptions<'a> {
             channel_id: None,
             async_cancel: None,
             timeout: None,
+            request_deadline: None,
         }
     }
 }

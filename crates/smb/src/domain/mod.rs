@@ -1220,12 +1220,14 @@ impl File {
                         offset,
                         max_len.min(self.inner.maximum_read_size()),
                         timeout,
+                        context.request_deadline.clone(),
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
                     .await
             })
         })
+        .with_engine_deadline()
     }
 
     /// Writes up to one negotiated write chunk at `offset`.
@@ -1246,12 +1248,14 @@ impl File {
                         offset,
                         bytes,
                         timeout,
+                        context.request_deadline.clone(),
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
                     .await
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn read_at_into<'a>(&'a self, offset: u64, buffer: &'a mut [u8]) -> Operation<'a, usize> {
@@ -1264,6 +1268,7 @@ impl File {
                         offset,
                         u32::try_from(buffer.len())?.min(self.inner.maximum_read_size()),
                         timeout,
+                        None,
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
@@ -1293,6 +1298,7 @@ impl File {
                         offset,
                         bytes,
                         timeout,
+                        None,
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
@@ -1314,6 +1320,7 @@ impl File {
                         offset,
                         first_length,
                         context.remaining()?,
+                        None,
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
@@ -1343,6 +1350,7 @@ impl File {
                             position,
                             request_length,
                             context.remaining()?,
+                            None,
                             context.cancellation.clone(),
                             context.runtime_replay(),
                         )
@@ -1384,6 +1392,7 @@ impl File {
                                         .min(bytes.len()),
                             ),
                             context.remaining()?,
+                            None,
                             context.cancellation.clone(),
                             context.runtime_replay(),
                         )

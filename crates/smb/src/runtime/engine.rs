@@ -24,7 +24,7 @@ use std::future::pending;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(test)]
@@ -642,12 +642,14 @@ struct WriteCommand {
     members: Arc<[RequestKey]>,
     frame: SendFrame,
     cancel_before_write: CancellationToken,
+    start_deadline: Option<Instant>,
 }
 
 struct PreparedOperation {
     key: RequestKey,
     result: crate::Result<SendFrame>,
     retain_raw: bool,
+    start_deadline: Option<Instant>,
     acknowledge: oneshot::Sender<Result<OperationSubmission, RuntimeError>>,
 }
 
@@ -687,6 +689,7 @@ type ReadStepFuture = BoxFuture<'static, std::thread::Result<ReadStep>>;
 
 enum WriteStepResult {
     Cancelled,
+    DeadlineBeforeSend,
     Sent {
         bytes: usize,
         result: Result<(), TransportError>,
@@ -765,16 +768,28 @@ fn write_step(mut transport: Box<dyn SmbTransportWrite>, command: WriteCommand) 
         let mut observe = move |bytes| {
             callback_progressed.fetch_add(bytes, Ordering::Relaxed);
         };
-        let outcome = {
+        let sent = |result| WriteStepResult::Sent {
+            bytes: future_progressed.load(Ordering::Relaxed),
+            result,
+        };
+        let result = {
             let send = transport.send_with_progress(&command.frame, &mut observe);
             tokio::pin!(send);
             enum SendPoll {
+                Expired,
                 Progress,
                 Complete(Result<(), TransportError>),
             }
             loop {
                 let before = future_progressed.load(Ordering::Relaxed);
                 let polled = std::future::poll_fn(|context| {
+                    if before == 0
+                        && command
+                            .start_deadline
+                            .is_some_and(|at| Instant::now() >= at)
+                    {
+                        return std::task::Poll::Ready(SendPoll::Expired);
+                    }
                     match std::future::Future::poll(send.as_mut(), context) {
                         std::task::Poll::Ready(result) => {
                             std::task::Poll::Ready(SendPoll::Complete(result))
@@ -799,24 +814,20 @@ fn write_step(mut transport: Box<dyn SmbTransportWrite>, command: WriteCommand) 
                 match control {
                     SendControl::Cancelled => {
                         if future_progressed.load(Ordering::Relaxed) == 0 {
-                            break None;
+                            break WriteStepResult::Cancelled;
                         }
                         future_progress_ready.notify_one();
-                        break Some(send.await);
+                        break sent(send.await);
+                    }
+                    SendControl::Polled(SendPoll::Expired) => {
+                        break WriteStepResult::DeadlineBeforeSend;
                     }
                     SendControl::Polled(SendPoll::Progress) => {
                         future_progress_ready.notify_one();
                     }
-                    SendControl::Polled(SendPoll::Complete(result)) => break Some(result),
+                    SendControl::Polled(SendPoll::Complete(result)) => break sent(result),
                 }
             }
-        };
-        let result = match outcome {
-            Some(result) => WriteStepResult::Sent {
-                bytes: future_progressed.load(Ordering::Relaxed),
-                result,
-            },
-            None => WriteStepResult::Cancelled,
         };
         WriteStep { transport, result }
     })
@@ -1090,6 +1101,17 @@ async fn owner_task(
             )
             .await;
         }
+        let now = clock.now();
+        if authority
+            .state
+            .next_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            advance_deadlines(now, &mut authority, &mut send_queue);
+            if authority.state.is_unhealthy() {
+                fatal.get_or_insert(RuntimeError::Transport("generation-unhealthy"));
+            }
+        }
         dispatch_next(
             &mut write,
             &mut active_write,
@@ -1101,7 +1123,16 @@ async fn owner_task(
             break;
         }
 
-        let deadline = authority.state.next_deadline();
+        let waiting_deadline = waiting_operation.as_ref().and_then(|command| {
+            command.operation.request_deadline()?;
+            command.deadline
+        });
+        let deadline = authority
+            .state
+            .next_deadline()
+            .into_iter()
+            .chain(waiting_deadline)
+            .min();
         let deadline_sleep = async {
             match deadline {
                 Some(deadline) => clock.sleep_until(deadline).await,
@@ -1210,6 +1241,11 @@ async fn owner_task(
                     Ok(step) => {
                         write = Some(step.transport);
                         match step.result {
+                            WriteStepResult::DeadlineBeforeSend => {
+                                authority.frame_members.remove(&key);
+                                authority.frame_cancellations.remove(&key);
+                                advance_deadlines(clock.now(), &mut authority, &mut send_queue);
+                            }
                             WriteStepResult::Cancelled => {
                                 process_io(
                                     IoEvent::WriteCancelled(key),
@@ -1317,13 +1353,7 @@ async fn owner_task(
                 }
             },
             _ = &mut deadline_sleep => {
-                let effects = authority.state.reduce(OwnerEvent::AdvanceTime { now: clock.now() });
-                apply_operation_effects(
-                    &effects,
-                    &mut authority.operation_pending,
-                    &mut authority.preparation_cancellations,
-                );
-                apply_owner_effects(effects, &mut authority.terminals);
+                advance_deadlines(clock.now(), &mut authority, &mut send_queue);
                 if authority.state.is_unhealthy() {
                     fatal = Some(RuntimeError::Transport("generation-unhealthy"));
                     let _ = publish_shutdown_reason(&shutdown_reason, fatal.as_ref(), close_request.is_some());
@@ -1477,6 +1507,14 @@ async fn process_operation_admission(
     preparations: &mut FuturesUnordered<BoxFuture<'static, PreparedOperation>>,
     preparation_order: &mut OrderedCompletionQueue<RequestKey, PreparedOperation>,
 ) -> Option<OperationAdmission> {
+    if command
+        .operation
+        .request_deadline()
+        .is_some_and(|deadline| deadline.expired())
+    {
+        reject_expired_operation(command);
+        return None;
+    }
     if let Some(dependency) = command.operation.dependency()
         && let Err(error) = authority.objects.validate_active(dependency)
     {
@@ -1510,6 +1548,14 @@ async fn process_operation_admission(
     if u32::from(credit_charge) > authority.state.available_credits() {
         return Some(command);
     }
+    if command
+        .operation
+        .request_deadline()
+        .is_some_and(|deadline| !deadline.claim() || deadline.expired())
+    {
+        reject_expired_operation(command);
+        return None;
+    }
     let effects = authority.state.reduce(OwnerEvent::Admit {
         payload_bytes,
         credit_charge,
@@ -1530,6 +1576,10 @@ async fn process_operation_admission(
     let key = plan.key;
     let response = command.operation.response_policy().clone();
     let replay = command.operation.replay_policy();
+    let start_deadline = command
+        .operation
+        .request_deadline()
+        .map(|deadline| deadline.at);
     let mut outgoing = command.operation.into_outgoing();
     outgoing.cmac_batch_eligible = cmac_batch_eligible;
     outgoing.message.header.message_id = key.message_id;
@@ -1569,6 +1619,7 @@ async fn process_operation_admission(
             members: Arc::from([key]),
             frame,
             cancel_before_write: CancellationToken::new(),
+            start_deadline,
         });
         let _ = command
             .acknowledge
@@ -1605,12 +1656,49 @@ async fn process_operation_admission(
                 key,
                 result,
                 retain_raw,
+                start_deadline,
                 acknowledge: command.acknowledge,
             }
         }
         .boxed(),
     );
     None
+}
+
+fn reject_expired_operation(command: OperationAdmission) {
+    let error = RuntimeError::Terminal(TerminalOutcome::TimedOut);
+    if let Some(terminal) = command.terminal {
+        let _ = terminal.send(Err(error.clone()));
+    }
+    let _ = command.acknowledge.send(Err(error));
+}
+
+fn advance_deadlines(
+    now: MonotonicTime,
+    authority: &mut RequestAuthority,
+    send_queue: &mut VecDeque<WriteCommand>,
+) {
+    let effects = authority.state.reduce(OwnerEvent::AdvanceTime { now });
+    for effect in &effects {
+        if let OwnerEffect::ReservationRolledBack(key) = effect {
+            // A definite timeout must remove a queued packet and prevent an
+            // active packet that has yet to send a byte from reaching the wire.
+            send_queue.retain(|command| !command.members.contains(key));
+            for (frame, members) in &authority.frame_members {
+                if members.contains(key)
+                    && let Some(cancellation) = authority.frame_cancellations.get(frame)
+                {
+                    cancellation.cancel();
+                }
+            }
+        }
+    }
+    apply_operation_effects(
+        &effects,
+        &mut authority.operation_pending,
+        &mut authority.preparation_cancellations,
+    );
+    apply_owner_effects(effects, &mut authority.terminals);
 }
 
 fn finish_prepared_operation(
@@ -1670,6 +1758,7 @@ fn finish_prepared_operation(
         members: Arc::from([key]),
         frame,
         cancel_before_write: CancellationToken::new(),
+        start_deadline: prepared.start_deadline,
     });
     let _ = prepared
         .acknowledge
@@ -1832,6 +1921,7 @@ async fn process_compound_admission(
         members: keys,
         frame,
         cancel_before_write: CancellationToken::new(),
+        start_deadline: None,
     });
     let _ = command.acknowledge.send(Ok(submissions));
     None
@@ -1868,6 +1958,7 @@ fn process_admission(
                 members: Arc::from([key]),
                 frame: command.frame,
                 cancel_before_write: CancellationToken::new(),
+                start_deadline: None,
             });
             let _ = command.acknowledge.send(Ok(key));
         }
@@ -3138,6 +3229,7 @@ mod tests {
             key: RequestKey::new(config.generation, config.initial_message_id),
             result: Ok(frame()),
             retain_raw: false,
+            start_deadline: None,
             acknowledge,
         };
         let mut send_queue = VecDeque::new();
@@ -3639,6 +3731,7 @@ mod tests {
                 members: Arc::from([key]),
                 frame: frame(),
                 cancel_before_write: cancellation,
+                start_deadline: None,
             })
             .await
             .unwrap();
@@ -3647,6 +3740,27 @@ mod tests {
         shutdown.cancel();
         drop(command_tx);
         assert!(matches!(pump.await, Ok(PumpExit::Write)));
+    }
+
+    #[tokio::test]
+    async fn expired_write_never_touches_transport() {
+        let (transport, control) = ScriptedTransport::new();
+        let (_, write) = transport.split().unwrap();
+        let key = RequestKey::new(GenerationId::new(1), 1);
+        let active = write_step(
+            write,
+            WriteCommand {
+                key,
+                members: Arc::from([key]),
+                frame: frame(),
+                cancel_before_write: CancellationToken::new(),
+                start_deadline: Some(Instant::now()),
+            },
+        );
+
+        let step = active.future.await.unwrap();
+        assert!(matches!(step.result, WriteStepResult::DeadlineBeforeSend));
+        assert!(control.captured_client_frames().is_empty());
     }
 
     #[tokio::test]
@@ -3669,6 +3783,7 @@ mod tests {
                     members: Arc::from([key]),
                     frame: frame(),
                     cancel_before_write: CancellationToken::new(),
+                    start_deadline: None,
                 })
                 .await
                 .unwrap();
@@ -3793,6 +3908,7 @@ mod tests {
                 members: Arc::from([key]),
                 frame: frame(),
                 cancel_before_write: cancellation.clone(),
+                start_deadline: None,
             })
             .await
             .unwrap();
@@ -3827,6 +3943,7 @@ mod tests {
                 members: Arc::from([key]),
                 frame: frame(),
                 cancel_before_write: cancellation.clone(),
+                start_deadline: None,
             })
             .await
             .unwrap();

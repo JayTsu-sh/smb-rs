@@ -83,6 +83,11 @@ be caught using the corresponding Python standard exceptions. Exceptions carry
 requests whose results could not be established. Check remote state before
 retrying an uncertain write.
 
+If the server confirms a rename and the temporary handle then fails to close,
+`rename()` raises `SmbCleanupError`. Its `operation_completed` is `True`,
+and `cleanup_error` describes the close failure. The destination name has
+already been confirmed by the server.
+
 Cancelling an asyncio task releases its wait immediately. Queued work may be
 cancelled before it starts. Mutations already admitted to Rust continue to
 settle and may change the server. Closing the client waits for admitted work
@@ -113,6 +118,14 @@ in the test environment, then run:
 python -m unittest discover -s python/tests -v
 ```
 
+On a Linux machine with Samba installed, the CI fixture also runs locally.
+Pass one or more interpreter paths from environments that have installed the
+same wheel:
+
+```bash
+bash python/tests/run-samba.sh /path/to/venv311/bin/python /path/to/venv312/bin/python
+```
+
 Optional environment variables exercise additional acceptance cases.
 `SMB_TEST_DOMAIN` supplies the NTLM domain, `SMB_TEST_DIRECTORY` names an
 existing empty child directory, `SMB_TEST_GUEST_URL` selects a share on a
@@ -123,3 +136,5 @@ share that requires SMB encryption. For the permissions regression, set
 `000` and able to rename and remove that file through its parent directory.
 Use an ordinary signed, unencrypted share for `SMB_TEST_URL` so the timeout
 test can identify WRITE replies while relaying the frames unchanged.
+`SMB_TEST_LOW_CREDITS_URL` selects a signed share on a server configured with
+`smb2 max credits = 8` for the unsent-write timeout regression.

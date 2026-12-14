@@ -4,7 +4,10 @@
 //! send/receive pairing. Message identity, credit accounting, wire sealing,
 //! response correlation, and terminal publication remain runtime concerns.
 
-use crate::command::{CommandRequest, CommandResponse};
+use crate::{
+    clock::RequestDeadline,
+    command::{CommandRequest, CommandResponse},
+};
 use bytes::Bytes;
 use smb_msg::{Command, Status};
 use std::cmp::max;
@@ -119,6 +122,7 @@ pub(crate) struct TypedOperation {
     outgoing: CommandRequest,
     dependency: Option<ObjectToken>,
     replay: ReplayPolicy,
+    request_deadline: Option<RequestDeadline>,
 }
 
 impl TypedOperation {
@@ -136,6 +140,7 @@ impl TypedOperation {
             outgoing,
             dependency: None,
             replay: ReplayPolicy::NeverReplay,
+            request_deadline: None,
         })
     }
 
@@ -146,6 +151,7 @@ impl TypedOperation {
             outgoing,
             dependency: None,
             replay: ReplayPolicy::NeverReplay,
+            request_deadline: None,
         }
     }
 
@@ -165,6 +171,15 @@ impl TypedOperation {
 
     pub(crate) const fn replay_policy(&self) -> ReplayPolicy {
         self.replay
+    }
+
+    pub(crate) fn with_request_deadline(mut self, deadline: Option<RequestDeadline>) -> Self {
+        self.request_deadline = deadline;
+        self
+    }
+
+    pub(crate) fn request_deadline(&self) -> Option<&RequestDeadline> {
+        self.request_deadline.as_ref()
     }
 
     pub(crate) fn response_policy(&self) -> &ResponsePolicy {

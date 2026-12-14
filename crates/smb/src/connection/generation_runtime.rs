@@ -159,9 +159,13 @@ impl GenerationRuntime {
         let operation = TypedOperation::new(message, policy)
             .map_err(|error| Error::InvalidArgument(error.to_string()))?
             .with_dependency(dependency)
-            .with_replay_policy(replay);
+            .with_replay_policy(replay)
+            .with_request_deadline(options.request_deadline.clone());
         let timeout = options.timeout.unwrap_or(self.timeout);
-        let deadline = self.clock.now().saturating_add(timeout);
+        let deadline = options.request_deadline.as_ref().map_or_else(
+            || self.clock.now().saturating_add(timeout),
+            |deadline| self.clock.project(deadline.at),
+        );
         let ticket = self
             .runtime
             .submit_operation(operation, Some(deadline))

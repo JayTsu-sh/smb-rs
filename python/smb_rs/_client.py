@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Condition
-from time import monotonic
 from types import TracebackType
 from typing import Literal, Self, TypeVar
 from urllib.parse import unquote, urlsplit
@@ -17,6 +16,7 @@ from urllib.parse import unquote, urlsplit
 from . import _native
 from ._errors import (
     _ERROR_TYPES,
+    SmbCleanupError,
     SmbCloseError,
     SmbError,
     SmbPermissionError,
@@ -118,17 +118,27 @@ def _native_call(
 ) -> _T:
     try:
         return call(*args)
-    except _native.NativeError as error:
-        kind, message, ntstatus, unknown, written = error.args
-        cls = _ERROR_TYPES.get(kind, SmbError)
-        raise cls(
-            message,
-            operation=operation,
-            path=path,
-            ntstatus=ntstatus,
-            outcome_unknown=unknown,
-            completed_bytes=written,
+    except _native.NativeCleanupError as error:
+        raise SmbCleanupError(
+            operation, path, _smb_error(error.args[0], "close", path)
         ) from None
+    except _native.NativeError as error:
+        raise _smb_error(error, operation, path) from None
+
+
+def _smb_error(
+    error: _native.NativeError, operation: str, path: str | None
+) -> SmbError:
+    kind, message, ntstatus, unknown, written = error.args
+    cls = _ERROR_TYPES.get(kind, SmbError)
+    return cls(
+        message,
+        operation=operation,
+        path=path,
+        ntstatus=ntstatus,
+        outcome_unknown=unknown,
+        completed_bytes=written,
+    )
 
 
 def _close_on_exit(close: Callable[[], None], original: BaseException | None) -> None:
@@ -217,8 +227,26 @@ class Client:
         connect_timeout: float = 10,
         operation_timeout: float = 30,
     ) -> Self:
+        return cls._connect(
+            url,
+            username,
+            password,
+            domain,
+            _native.NativeDeadline(_timeout(connect_timeout)),
+            operation_timeout,
+        )
+
+    @classmethod
+    def _connect(
+        cls,
+        url: str,
+        username: str,
+        password: str,
+        domain: str | None,
+        deadline: _native.NativeDeadline,
+        operation_timeout: float,
+    ) -> Self:
         server, share = _parse_target(url)
-        connect_timeout = _timeout(connect_timeout)
         operation_timeout = _timeout(operation_timeout)
         if not isinstance(username, str) or not isinstance(password, str):
             raise TypeError("username and password must be strings")
@@ -240,7 +268,7 @@ class Client:
             share,
             username,
             password,
-            connect_timeout,
+            deadline,
         )
         return cls(native, operation_timeout)
 
@@ -275,23 +303,34 @@ class Client:
             admitted.release()
 
     def listdir(self, path: str = "") -> list[str]:
+        return self._listdir(path, _native.NativeDeadline(self._timeout))
+
+    def _listdir(self, path: str, deadline: _native.NativeDeadline) -> list[str]:
         path = _path(path, root=True)
-        return self._call("listdir", path, self._native.listdir, path, self._timeout)
+        return self._call("listdir", path, self._native.listdir, path, deadline)
 
     def stat(self, path: str) -> Stat:
+        return self._stat(path, _native.NativeDeadline(self._timeout))
+
+    def _stat(self, path: str, deadline: _native.NativeDeadline) -> Stat:
         path = _path(path, root=True)
         kind, size, created, accessed, modified = self._call(
-            "stat", path, self._native.stat, path, self._timeout
+            "stat", path, self._native.stat, path, deadline
         )
         return Stat(
             kind, size, _datetime(created), _datetime(accessed), _datetime(modified)
         )
 
     def open_file(self, path: str, mode: Mode = "r") -> File:
+        return self._open_file(path, mode, _native.NativeDeadline(self._timeout))
+
+    def _open_file(
+        self, path: str, mode: Mode, deadline: _native.NativeDeadline
+    ) -> File:
         path = _path(path)
 
         def open_owned(admitted: _native.NativeOperation) -> File:
-            native = self._native.open_file(path, mode, self._timeout, admitted)
+            native = self._native.open_file(path, mode, deadline, admitted)
             file = File(self, native, path, mode)
             with self._condition:
                 self._files.add(file)
@@ -300,12 +339,20 @@ class Client:
         return self._call("open_file", path, open_owned)
 
     def rename(self, src: str, dst: str, *, replace: bool = False) -> None:
+        self._rename(src, dst, replace, _native.NativeDeadline(self._timeout))
+
+    def _rename(
+        self, src: str, dst: str, replace: bool, deadline: _native.NativeDeadline
+    ) -> None:
         src, dst = _path(src), _path(dst)
-        self._call("rename", src, self._native.rename, src, dst, replace, self._timeout)
+        self._call("rename", src, self._native.rename, src, dst, replace, deadline)
 
     def unlink(self, path: str) -> None:
+        self._unlink(path, _native.NativeDeadline(self._timeout))
+
+    def _unlink(self, path: str, deadline: _native.NativeDeadline) -> None:
         path = _path(path)
-        self._call("unlink", path, self._native.unlink, path, self._timeout)
+        self._call("unlink", path, self._native.unlink, path, deadline)
 
     def close(self) -> None:
         self._close.stop_admission(self._native.stop_admission)
@@ -357,21 +404,29 @@ class File:
         self._failures: list[SmbError] = []
 
     def read_at(self, offset: int, size: int) -> bytes:
-        return self._read_at(offset, size, self._client._timeout)
+        return self._read_at(
+            offset, size, _native.NativeDeadline(self._client._timeout)
+        )
 
-    def _read_at(self, offset: int, size: int, timeout: float) -> bytes:
+    def _read_at(
+        self, offset: int, size: int, deadline: _native.NativeDeadline
+    ) -> bytes:
         return self._client._call(
             "read_at",
             self._path,
             self._native.read_at,
             offset,
             size,
-            timeout,
+            deadline,
             file=self,
         )
 
     def _writeable_call(
-        self, operation: str, call: Callable[..., _T], *args: object, timeout: float
+        self,
+        operation: str,
+        call: Callable[..., _T],
+        *args: object,
+        deadline: _native.NativeDeadline,
     ) -> _T:
         def writeable(admitted: _native.NativeOperation) -> _T:
             if self._mode == "r":
@@ -381,20 +436,26 @@ class File:
                     path=self._path,
                     completed_bytes=0 if operation == "write_at" else None,
                 )
-            return call(*args, timeout, admitted)
+            return call(*args, deadline, admitted)
 
         return self._client._call(operation, self._path, writeable, file=self)
 
     def write_at(self, offset: int, data: Buffer) -> int:
-        return self._write_at(offset, _payload(data), self._client._timeout)
+        deadline = _native.NativeDeadline(self._client._timeout)
+        return self._write_at(offset, _payload(data), deadline)
 
-    def _write_at(self, offset: int, data: bytes, timeout: float) -> int:
+    def _write_at(
+        self, offset: int, data: bytes, deadline: _native.NativeDeadline
+    ) -> int:
         return self._writeable_call(
-            "write_at", self._native.write_at, offset, data, timeout=timeout
+            "write_at", self._native.write_at, offset, data, deadline=deadline
         )
 
     def flush(self) -> None:
-        self._writeable_call("flush", self._native.flush, timeout=self._client._timeout)
+        self._flush(_native.NativeDeadline(self._client._timeout))
+
+    def _flush(self, deadline: _native.NativeDeadline) -> None:
+        self._writeable_call("flush", self._native.flush, deadline=deadline)
 
     def close(self) -> None:
         client = self._client
@@ -444,7 +505,7 @@ def _cleanup_open(handle: Client | File) -> None:
 
 class _Deadline:
     def __init__(self, seconds: float, operation: str, path: str | None = None) -> None:
-        self.expires = monotonic() + seconds
+        self.native = _native.NativeDeadline(seconds)
         self.operation = operation
         self.path = path
 
@@ -458,15 +519,14 @@ class _Deadline:
 
     async def run(
         self,
-        call: Callable[[float], _T],
+        call: Callable[[_native.NativeDeadline], _T],
         *,
         abandoned: Callable[[_T], None] | None = None,
     ) -> _T:
         def start() -> _T:
-            remaining = self.expires - monotonic()
-            if remaining <= 0:
+            if self.native.remaining() == 0:
                 raise self.error()
-            return call(remaining)
+            return call(self.native)
 
         return await _submit(start, abandoned=abandoned, deadline=self)
 
@@ -483,13 +543,11 @@ async def _submit(
     result = asyncio.wrap_future(work)
     try:
         if deadline is not None and not result.done():
-            await asyncio.wait(
-                (result,), timeout=max(0, deadline.expires - monotonic())
-            )
+            await asyncio.wait((result,), timeout=deadline.native.remaining())
             if not result.done() and work.cancel():
                 raise deadline.error()
-            # Once the worker starts, Rust owns the remaining deadline and
-            # reports any acknowledged write progress.
+            # A running worker still uses the original Rust deadline. Wait
+            # for its terminal result so acknowledged progress is retained.
         return await asyncio.shield(result)
     except asyncio.CancelledError:
         if not closing and not work.cancel() and abandoned is not None:
@@ -529,13 +587,8 @@ class AsyncClient:
         loop = asyncio.get_running_loop()
         deadline = _Deadline(_timeout(connect_timeout), "connect")
         client = await deadline.run(
-            lambda remaining: Client.connect(
-                url,
-                username=username,
-                password=password,
-                domain=domain,
-                connect_timeout=remaining,
-                operation_timeout=operation_timeout,
+            lambda limit: Client._connect(
+                url, username, password, domain, limit, operation_timeout
             ),
             abandoned=_cleanup_open,
         )
@@ -553,26 +606,32 @@ class AsyncClient:
 
     async def listdir(self, path: str = "") -> list[str]:
         self._check_open("listdir", path)
-        return await _submit(lambda: self._client.listdir(path))
+        deadline = _Deadline(self._client._timeout, "listdir", path)
+        return await deadline.run(lambda limit: self._client._listdir(path, limit))
 
     async def stat(self, path: str) -> Stat:
         self._check_open("stat", path)
-        return await _submit(lambda: self._client.stat(path))
+        deadline = _Deadline(self._client._timeout, "stat", path)
+        return await deadline.run(lambda limit: self._client._stat(path, limit))
 
     async def open_file(self, path: str, mode: Mode = "r") -> AsyncFile:
         self._check_open("open_file", path)
-        file = await _submit(
-            lambda: self._client.open_file(path, mode), abandoned=_cleanup_open
+        deadline = _Deadline(self._client._timeout, "open_file", path)
+        file = await deadline.run(
+            lambda limit: self._client._open_file(path, mode, limit),
+            abandoned=_cleanup_open,
         )
         return AsyncFile(self, file)
 
     async def rename(self, src: str, dst: str, *, replace: bool = False) -> None:
         self._check_open("rename", src)
-        await _submit(lambda: self._client.rename(src, dst, replace=replace))
+        deadline = _Deadline(self._client._timeout, "rename", src)
+        await deadline.run(lambda limit: self._client._rename(src, dst, replace, limit))
 
     async def unlink(self, path: str) -> None:
         self._check_open("unlink", path)
-        await _submit(lambda: self._client.unlink(path))
+        deadline = _Deadline(self._client._timeout, "unlink", path)
+        await deadline.run(lambda limit: self._client._unlink(path, limit))
 
     async def close(self) -> None:
         self._check_loop()
@@ -604,7 +663,7 @@ class AsyncFile:
         self._client._check_open("read_at", self._file._path, self._file)
         deadline = _Deadline(self._file._client._timeout, "read_at", self._file._path)
         return await deadline.run(
-            lambda remaining: self._file._read_at(offset, size, remaining)
+            lambda limit: self._file._read_at(offset, size, limit)
         )
 
     async def write_at(self, offset: int, data: Buffer) -> int:
@@ -612,12 +671,13 @@ class AsyncFile:
         deadline = _Deadline(self._file._client._timeout, "write_at", self._file._path)
         snapshot = _payload(data)
         return await deadline.run(
-            lambda remaining: self._file._write_at(offset, snapshot, remaining)
+            lambda limit: self._file._write_at(offset, snapshot, limit)
         )
 
     async def flush(self) -> None:
         self._client._check_open("flush", self._file._path, self._file)
-        await _submit(self._file.flush)
+        deadline = _Deadline(self._file._client._timeout, "flush", self._file._path)
+        await deadline.run(self._file._flush)
 
     async def close(self) -> None:
         self._client._check_loop()

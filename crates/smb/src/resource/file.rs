@@ -4,6 +4,7 @@ use std::ops::{Deref, DerefMut};
 
 pub(crate) struct FileOperationOptions {
     pub(crate) timeout: Option<std::time::Duration>,
+    pub(crate) request_deadline: Option<crate::clock::RequestDeadline>,
     pub(crate) cancellation: Option<tokio_util::sync::CancellationToken>,
     pub(crate) replay: crate::runtime::ReplayPolicy,
 }
@@ -12,6 +13,7 @@ impl Default for FileOperationOptions {
     fn default() -> Self {
         Self {
             timeout: None,
+            request_deadline: None,
             cancellation: None,
             replay: crate::runtime::ReplayPolicy::NeverReplay,
         }
@@ -141,6 +143,7 @@ impl File {
         if let Some(cancellation) = operation.cancellation {
             options = options.with_cancellation_token(cancellation);
         }
+        options.request_deadline = operation.request_deadline;
         self.handle
             .execute_request_with_replay(request, options, operation.replay)
             .await
@@ -188,6 +191,7 @@ impl File {
         if let Some(cancellation) = operation.cancellation {
             options = options.with_cancellation_token(cancellation);
         }
+        options.request_deadline = operation.request_deadline;
         let response = self
             .handle
             .execute_request_with_replay(outgoing, options, operation.replay)
