@@ -241,6 +241,14 @@ impl TypedOperation {
         true
     }
 
+    pub(crate) fn io_length(&self) -> Option<u32> {
+        match &self.outgoing.message.content {
+            RequestContent::Read(request) => Some(request.length),
+            RequestContent::Write(request) => Some(request.length),
+            _ => None,
+        }
+    }
+
     pub(crate) fn into_outgoing(self) -> CommandRequest {
         self.outgoing
     }

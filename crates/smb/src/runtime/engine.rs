@@ -16,6 +16,7 @@ use crate::error::NetworkFailure;
 use crate::session::SessionAndChannel;
 use futures_core::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use smb_msg::ResponseContent;
 use smb_transport::{
     SendFrame, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError, TransportFrame,
 };
@@ -110,6 +111,8 @@ pub(crate) enum RuntimeError {
     EventBackpressure,
     #[error("generation runtime wire pipeline failed: {0}")]
     Wire(&'static str),
+    #[error("READ response contained {received} bytes for a {requested}-byte request")]
+    ReadLengthExceeded { requested: u32, received: usize },
     #[error("generation runtime request completed as {0:?}")]
     Terminal(TerminalOutcome),
     #[error("generation runtime does not own request {0}")]
@@ -563,6 +566,7 @@ type OperationAcknowledgement = oneshot::Sender<Result<OperationSubmission, Runt
 struct OperationPending {
     acknowledge: Option<OperationAcknowledgement>,
     response: ResponsePolicy,
+    io_length: Option<u32>,
     replay: ReplayPolicy,
     request_raw: Option<bytes::Bytes>,
     terminal: Option<oneshot::Sender<Result<OperationResult, RuntimeError>>>,
@@ -1649,6 +1653,7 @@ async fn process_operation_admission(
 
     let key = plan.key;
     let response = command.operation.response_policy().clone();
+    let io_length = command.operation.io_length();
     let replay = command.operation.replay_policy();
     let start_deadline = command
         .operation
@@ -1681,6 +1686,7 @@ async fn process_operation_admission(
             OperationPending {
                 acknowledge: None,
                 response,
+                io_length,
                 replay,
                 request_raw: request_raw.clone(),
                 terminal: command.terminal,
@@ -1709,6 +1715,7 @@ async fn process_operation_admission(
         OperationPending {
             acknowledge: Some(command.acknowledge),
             response,
+            io_length,
             replay,
             request_raw: None,
             terminal: command.terminal,
@@ -1900,7 +1907,7 @@ async fn process_compound_admission(
             caller_deadline: command.deadline,
         });
         let Some(OwnerEffect::Admitted(plan)) = effects.first() else {
-            for (key, _, _) in &admitted {
+            for (key, _, _, _) in &admitted {
                 authority
                     .state
                     .reduce(OwnerEvent::PrepareFailed { key: *key });
@@ -1914,19 +1921,20 @@ async fn process_compound_admission(
         };
         let key = plan.key;
         let response = operation.response_policy().clone();
+        let io_length = operation.io_length();
         let replay = operation.replay_policy();
         let mut outgoing = operation.into_outgoing();
         outgoing.message.header.message_id = key.message_id;
         outgoing.message.header.credit_charge = plan.credit_charge;
         outgoing.message.header.credit_request = plan.credit_request;
-        admitted.push((key, response, replay));
+        admitted.push((key, response, io_length, replay));
         outgoing_messages.push(outgoing);
     }
 
     let frame = match wire.transform_outgoing_compound(outgoing_messages).await {
         Ok(frame) => frame,
         Err(_) => {
-            for (key, _, _) in &admitted {
+            for (key, _, _, _) in &admitted {
                 authority
                     .state
                     .reduce(OwnerEvent::PrepareFailed { key: *key });
@@ -1940,7 +1948,7 @@ async fn process_compound_admission(
 
     let keys = admitted
         .iter()
-        .map(|(key, _, _)| *key)
+        .map(|(key, _, _, _)| *key)
         .collect::<Arc<[_]>>();
     let submissions = keys
         .iter()
@@ -1950,12 +1958,13 @@ async fn process_compound_admission(
             request_raw: None,
         })
         .collect();
-    for (key, response, replay) in admitted {
+    for (key, response, io_length, replay) in admitted {
         authority.operation_pending.insert(
             key,
             OperationPending {
                 acknowledge: None,
                 response,
+                io_length,
                 replay,
                 request_raw: None,
                 terminal: None,
@@ -2503,6 +2512,20 @@ fn process_decoded_response(
         *fatal = Some(RuntimeError::Wire("operation-response-contract"));
         return;
     }
+    // Credits belong to the authenticated response header. A bad I/O
+    // count cannot be delivered as a successful result to the caller.
+    let io_error = match (pending.io_length, &message.message.content) {
+        (Some(limit), ResponseContent::Write(write)) if write.count > limit => {
+            Some(RuntimeError::Terminal(TerminalOutcome::OutcomeUnknown))
+        }
+        (Some(limit), ResponseContent::Read(read)) if read.data_len() > limit as usize => {
+            Some(RuntimeError::ReadLengthExceeded {
+                requested: limit,
+                received: read.data_len(),
+            })
+        }
+        _ => None,
+    };
     let effects = authority.state.reduce(OwnerEvent::Response {
         key,
         event: super::state::ResponseEvent::Final,
@@ -2522,15 +2545,15 @@ fn process_decoded_response(
     });
     apply_owner_effects(effects, &mut authority.terminals);
     if publishes_response {
-        complete_operation(
-            &mut authority.operation_pending,
-            key,
-            Ok(OperationResult {
+        let result = match io_error {
+            Some(error) => Err(error),
+            None => Ok(OperationResult {
                 key,
                 response: message,
                 request_raw: None,
             }),
-        );
+        };
+        complete_operation(&mut authority.operation_pending, key, result);
     } else if authority
         .operation_pending
         .get(&key)
@@ -2958,6 +2981,7 @@ mod tests {
     }
 
     struct GatedTransport {
+        read: Box<dyn SmbTransportRead>,
         control: GateControl,
         progress_before_release: bool,
     }
@@ -3051,7 +3075,7 @@ mod tests {
         ) -> smb_transport::error::Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)>
         {
             Ok((
-                Box::new(PendingRead),
+                self.read,
                 Box::new(GatedWrite {
                     control: self.control,
                     progress_before_release: self.progress_before_release,
@@ -3323,6 +3347,7 @@ mod tests {
                 OperationPending {
                     acknowledge: Some(acknowledge),
                     response: operation.response_policy().clone(),
+                    io_length: None,
                     replay: operation.replay_policy(),
                     request_raw: None,
                     terminal,
@@ -4082,6 +4107,7 @@ mod tests {
     async fn close_deadline_aborts_and_joins_a_stuck_active_write() {
         let control = GateControl::new();
         let transport = Box::new(GatedTransport {
+            read: Box::new(PendingRead),
             control: control.clone(),
             progress_before_release: true,
         });
@@ -4418,6 +4444,7 @@ mod tests {
     async fn typed_cancel_before_first_progress_proves_cancelled() {
         let control = GateControl::new();
         let transport = Box::new(GatedTransport {
+            read: Box::new(PendingRead),
             control: control.clone(),
             progress_before_release: false,
         });
@@ -4571,9 +4598,20 @@ mod tests {
         assert_eq!(report.unresolved_requests, 0);
     }
 
-    async fn runtime_with_fragmented_credits() -> (RuntimeHandle, Arc<ManualClock>, RuntimeEvents) {
+    struct FragmentedRuntime {
+        handle: RuntimeHandle,
+        clock: Arc<ManualClock>,
+        events: RuntimeEvents,
+        gate: GateControl,
+        server: ScriptedTransportControl,
+    }
+
+    async fn runtime_with_fragmented_credits() -> FragmentedRuntime {
+        let (transport, server) = ScriptedTransport::new();
+        let (read, _) = transport.split().unwrap();
         let gate = GateControl::new();
         let transport = Box::new(GatedTransport {
+            read,
             control: gate.clone(),
             progress_before_release: false,
         });
@@ -4600,7 +4638,13 @@ mod tests {
         clock.advance(Duration::from_secs(1)).await.unwrap();
         assert_eq!(hole.completion().await, Ok(TerminalOutcome::TimedOut));
 
-        (handle, clock, events)
+        FragmentedRuntime {
+            handle,
+            clock,
+            events,
+            gate,
+            server,
+        }
     }
 
     fn fragmented_read(return_raw: bool) -> TypedOperation {
@@ -4619,7 +4663,12 @@ mod tests {
 
     #[tokio::test]
     async fn small_request_passes_a_head_blocked_by_fragmented_message_ids() {
-        let (handle, clock, _events) = runtime_with_fragmented_credits().await;
+        let FragmentedRuntime {
+            handle,
+            clock,
+            events: _events,
+            ..
+        } = runtime_with_fragmented_credits().await;
         let head_deadline = clock.now().saturating_add(Duration::from_secs(2));
         let head = handle.submit_operation(fragmented_read(false), Some(head_deadline));
         tokio::pin!(head);
@@ -4662,7 +4711,11 @@ mod tests {
 
     #[tokio::test]
     async fn positioned_read_can_use_a_smaller_contiguous_credit_range() {
-        let (handle, _, _events) = runtime_with_fragmented_credits().await;
+        let FragmentedRuntime {
+            handle,
+            events: _events,
+            ..
+        } = runtime_with_fragmented_credits().await;
         let read = fragmented_read(true).with_request_deadline(Some(
             crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(5)),
         ));
@@ -4683,6 +4736,110 @@ mod tests {
         assert_eq!(read.length, 6 * 65_536);
         assert_eq!(read.offset, 7);
         assert_eq!(read.minimum_count, 1);
+    }
+
+    impl FragmentedRuntime {
+        async fn respond_to_shortened_io(
+            &mut self,
+            operation: TypedOperation,
+            command: smb_msg::Command,
+            count: u32,
+        ) -> Result<OperationResult, RuntimeError> {
+            let operation = operation.with_request_deadline(Some(
+                crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(5)),
+            ));
+            let ticket = self.handle.submit_operation(operation, None).await.unwrap();
+            assert_eq!(ticket.key.message_id, 20);
+            // Release the two existing writes and then the resized I/O request.
+            for message_id in [10, 14, 20] {
+                self.gate.release.notify_one();
+                wait_for_write(
+                    &mut self.events,
+                    RequestKey::new(ticket.key.generation, message_id),
+                )
+                .await;
+            }
+            let mut response = echo_response(ticket.key.message_id).to_vec();
+            response[SMB2_COMMAND_RANGE].copy_from_slice(&(command as u16).to_le_bytes());
+            response.resize(SMB2_HEADER_SIZE + 16, 0);
+            response[SMB2_HEADER_SIZE..SMB2_HEADER_SIZE + 2].copy_from_slice(&17u16.to_le_bytes());
+            response[SMB2_HEADER_SIZE + 4..SMB2_HEADER_SIZE + 8]
+                .copy_from_slice(&count.to_le_bytes());
+            if command == smb_msg::Command::Read {
+                response[SMB2_HEADER_SIZE + 2] = (SMB2_HEADER_SIZE + 16) as u8;
+                response.resize(response.len() + count as usize, b'x');
+            }
+            self.server.push_server_frame(Bytes::from(response));
+            ticket.completion().await
+        }
+    }
+
+    #[tokio::test]
+    async fn shortened_write_rejects_counts_over_the_sent_payload() {
+        use smb_msg::{Command, FileId, RequestContent, WriteFlags, WriteRequest};
+        for (count, valid) in [(384 * 1024, true), (448 * 1024, false), (512 * 1024, false)] {
+            let mut runtime = runtime_with_fragmented_credits().await;
+            let length = 512 * 1024;
+            let mut outgoing = CommandRequest::new(RequestContent::Write(WriteRequest::new(
+                0,
+                FileId::EMPTY,
+                WriteFlags::new(),
+                length,
+            )))
+            .with_additional_data(Bytes::from(vec![0x42; length as usize]));
+            outgoing.security = Some(Protection::None);
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                runtime.respond_to_shortened_io(
+                    TypedOperation::any_status(outgoing),
+                    Command::Write,
+                    count,
+                ),
+            )
+            .await
+            .unwrap();
+            if valid {
+                let confirmed = result
+                    .unwrap()
+                    .response
+                    .message
+                    .content
+                    .to_write()
+                    .unwrap()
+                    .count;
+                assert_eq!(confirmed, count);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(RuntimeError::Terminal(TerminalOutcome::OutcomeUnknown))
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shortened_read_rejects_data_over_the_sent_length() {
+        let mut runtime = runtime_with_fragmented_credits().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.respond_to_shortened_io(
+                fragmented_read(false),
+                smb_msg::Command::Read,
+                448 * 1024,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeError::ReadLengthExceeded {
+                requested: 393_216,
+                received: 458_752,
+            })
+        ));
     }
 
     #[tokio::test]

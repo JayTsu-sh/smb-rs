@@ -309,6 +309,7 @@ fn map_runtime_error_value(error: RuntimeError, timeout: std::time::Duration) ->
         RuntimeError::ControlBackpressure => Error::Backpressure("control"),
         RuntimeError::EventBackpressure => Error::Backpressure("event"),
         RuntimeError::Terminal(TerminalOutcome::GenerationLost) => Error::ConnectionStopped,
+        error @ RuntimeError::ReadLengthExceeded { .. } => Error::InvalidMessage(error.to_string()),
         RuntimeError::Object(_) => Error::StaleObject,
         // A closed generation alone establishes no network failure. The instance mapper
         // resolves its published cause; a missing owner remains an internal fault.
