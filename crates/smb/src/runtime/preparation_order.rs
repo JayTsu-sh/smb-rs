@@ -25,6 +25,10 @@ where
         self.order.is_empty()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
     pub(crate) fn reserve(&mut self, key: K) {
         assert!(
             self.reserved.insert(key),

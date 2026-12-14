@@ -4,7 +4,7 @@ use super::operation::{
     OperationResult, OperationSubmission, ReplayPolicy, ResponsePolicy, TypedOperation,
 };
 use super::preparation_order::OrderedCompletionQueue;
-use super::reducer::{CallerOutcome, GenerationId, ReduceEffect, RequestKey, TerminalOutcome};
+use super::reducer::{GenerationId, ReduceEffect, RequestKey, TerminalOutcome};
 use super::state::{
     AdmissionError, AdmissionLimits, GenerationState, OwnerEffect, OwnerEvent, RequestProgress,
 };
@@ -556,7 +556,10 @@ struct CompoundAdmission {
     acknowledge: oneshot::Sender<Result<Vec<OperationSubmission>, RuntimeError>>,
 }
 
+type OperationAcknowledgement = oneshot::Sender<Result<OperationSubmission, RuntimeError>>;
+
 struct OperationPending {
+    acknowledge: Option<OperationAcknowledgement>,
     response: ResponsePolicy,
     replay: ReplayPolicy,
     request_raw: Option<bytes::Bytes>,
@@ -650,7 +653,6 @@ struct PreparedOperation {
     result: crate::Result<SendFrame>,
     retain_raw: bool,
     start_deadline: Option<Instant>,
-    acknowledge: oneshot::Sender<Result<OperationSubmission, RuntimeError>>,
 }
 
 struct PreparedInbound {
@@ -1525,7 +1527,9 @@ async fn process_operation_admission(
         let _ = command.acknowledge.send(Err(error));
         return None;
     }
-    if authority.operation_pending.len() >= authority.state.operation_limit() {
+    if authority.operation_pending.len() >= authority.state.operation_limit()
+        || preparation_order.len() >= authority.state.operation_limit()
+    {
         let error = RuntimeError::Admission(AdmissionError::OperationsExhausted);
         if let Some(terminal) = command.terminal {
             let _ = terminal.send(Err(error.clone()));
@@ -1586,7 +1590,7 @@ async fn process_operation_admission(
     outgoing.message.header.credit_charge = plan.credit_charge;
     outgoing.message.header.credit_request = plan.credit_request;
     let retain_raw = outgoing.return_raw_data;
-    if !wire.should_prepare_concurrently(&outgoing) {
+    if start_deadline.is_none() && !wire.should_prepare_concurrently(&outgoing) {
         let frame = match wire.transform_outgoing(outgoing).await {
             Ok(frame) => frame,
             Err(_) => {
@@ -1605,6 +1609,7 @@ async fn process_operation_admission(
         authority.operation_pending.insert(
             key,
             OperationPending {
+                acknowledge: None,
                 response,
                 replay,
                 request_raw: request_raw.clone(),
@@ -1632,6 +1637,7 @@ async fn process_operation_admission(
     authority.operation_pending.insert(
         key,
         OperationPending {
+            acknowledge: Some(command.acknowledge),
             response,
             replay,
             request_raw: None,
@@ -1657,7 +1663,6 @@ async fn process_operation_admission(
                 result,
                 retain_raw,
                 start_deadline,
-                acknowledge: command.acknowledge,
             }
         }
         .boxed(),
@@ -1709,24 +1714,16 @@ fn finish_prepared_operation(
 ) {
     let key = prepared.key;
     authority.preparation_cancellations.remove(&key);
-    let Some(caller) = authority.state.request(key).map(|request| request.caller()) else {
-        // A preparation-stage request can disappear only when its caller
-        // deadline rolls back the still-uncommitted reservation. The caller
-        // cannot explicitly cancel yet because acknowledgement (and thus the
-        // request key) is published only after preparation completes.
-        authority.operation_pending.remove(&key);
-        let _ = prepared
-            .acknowledge
-            .send(Err(RuntimeError::Terminal(TerminalOutcome::TimedOut)));
+    let Some(pending) = authority.operation_pending.get_mut(&key) else {
+        // The owner may have settled the caller while this result waited in order.
         return;
     };
-    if let CallerOutcome::Terminal(outcome) = caller {
-        authority.operation_pending.remove(&key);
-        let _ = prepared
-            .acknowledge
-            .send(Err(RuntimeError::Terminal(outcome)));
+    let Some(acknowledge) = pending.acknowledge.take() else {
+        *fatal = Some(RuntimeError::Wire(
+            "prepared-operation-already-acknowledged",
+        ));
         return;
-    }
+    };
 
     let frame = match prepared.result {
         Ok(frame) => frame,
@@ -1738,7 +1735,7 @@ fn finish_prepared_operation(
             {
                 let _ = terminal.send(Err(error.clone()));
             }
-            let _ = prepared.acknowledge.send(Err(error));
+            let _ = acknowledge.send(Err(error));
             return;
         }
     };
@@ -1746,12 +1743,6 @@ fn finish_prepared_operation(
         .retain_raw
         .then(|| frame.segments().first().cloned())
         .flatten();
-    let Some(pending) = authority.operation_pending.get_mut(&key) else {
-        let error = RuntimeError::Wire("prepared-operation-missing");
-        let _ = prepared.acknowledge.send(Err(error.clone()));
-        *fatal = Some(error);
-        return;
-    };
     pending.request_raw = request_raw.clone();
     send_queue.push_back(WriteCommand {
         key,
@@ -1760,9 +1751,7 @@ fn finish_prepared_operation(
         cancel_before_write: CancellationToken::new(),
         start_deadline: prepared.start_deadline,
     });
-    let _ = prepared
-        .acknowledge
-        .send(Ok(OperationSubmission { key, request_raw }));
+    let _ = acknowledge.send(Ok(OperationSubmission { key, request_raw }));
     if let Some(message) = authority.early_responses.remove(&key) {
         process_decoded_response(message, authority, fatal);
     }
@@ -1903,6 +1892,7 @@ async fn process_compound_admission(
         authority.operation_pending.insert(
             key,
             OperationPending {
+                acknowledge: None,
                 response,
                 replay,
                 request_raw: None,
@@ -2550,7 +2540,12 @@ fn complete_operation(
     {
         completed.request_raw = entry.request_raw.take();
     }
-    if let Some(terminal) = entry.terminal.take() {
+    if let (Some(acknowledge), Err(error)) = (entry.acknowledge.take(), &result) {
+        let _ = acknowledge.send(Err(error.clone()));
+        if let Some(terminal) = entry.terminal.take() {
+            let _ = terminal.send(result);
+        }
+    } else if let Some(terminal) = entry.terminal.take() {
         let _ = terminal.send(result);
     } else {
         entry.buffered = Some(result);
@@ -3201,7 +3196,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_preparation_is_discarded_after_deadline_rollback() {
+    async fn preparation_timeout_returns_before_an_earlier_preparation_finishes() {
         let config = config();
         let mut authority = RequestAuthority {
             state: GenerationState::new(
@@ -3224,24 +3219,75 @@ mod tests {
             large_mtu: false,
             target_credits: config.target_credits,
         };
-        let (acknowledge, acknowledged) = oneshot::channel();
-        let prepared = PreparedOperation {
-            key: RequestKey::new(config.generation, config.initial_message_id),
+        let deadline = MonotonicTime::ZERO.saturating_add(Duration::from_secs(1));
+        let mut admit = |caller_deadline| {
+            let effects = authority.state.reduce(OwnerEvent::Admit {
+                payload_bytes: 0,
+                credit_charge: 1,
+                caller_deadline,
+            });
+            let [OwnerEffect::Admitted(plan)] = effects.as_slice() else {
+                panic!("request must be admitted");
+            };
+            plan.key
+        };
+        let first = admit(None);
+        let second = admit(Some(deadline));
+        let mut order = OrderedCompletionQueue::default();
+        order.reserve(first);
+        order.reserve(second);
+
+        let (first_acknowledge, mut first_acknowledged) = oneshot::channel();
+        let (second_acknowledge, mut second_acknowledged) = oneshot::channel();
+        let (terminal, mut completion) = oneshot::channel();
+        let operation = session_setup_operation(false);
+        for (key, acknowledge, terminal) in [
+            (first, first_acknowledge, None),
+            (second, second_acknowledge, Some(terminal)),
+        ] {
+            authority.operation_pending.insert(
+                key,
+                OperationPending {
+                    acknowledge: Some(acknowledge),
+                    response: operation.response_policy().clone(),
+                    replay: operation.replay_policy(),
+                    request_raw: None,
+                    terminal,
+                    buffered: None,
+                    draining: false,
+                    caller_completed: false,
+                },
+            );
+        }
+        let prepared = |key| PreparedOperation {
+            key,
             result: Ok(frame()),
             retain_raw: false,
             start_deadline: None,
-            acknowledge,
         };
+        assert!(order.complete(second, prepared(second)).is_empty());
         let mut send_queue = VecDeque::new();
-        let mut fatal = None;
-
-        finish_prepared_operation(prepared, &mut authority, &mut send_queue, &mut fatal);
-
+        advance_deadlines(deadline, &mut authority, &mut send_queue);
         assert!(matches!(
-            acknowledged.await.unwrap(),
-            Err(RuntimeError::Terminal(TerminalOutcome::TimedOut))
+            second_acknowledged.try_recv(),
+            Ok(Err(RuntimeError::Terminal(TerminalOutcome::TimedOut)))
         ));
+        assert!(matches!(
+            completion.try_recv(),
+            Ok(Err(RuntimeError::Terminal(TerminalOutcome::TimedOut)))
+        ));
+        assert!(first_acknowledged.try_recv().is_err());
         assert!(send_queue.is_empty());
+
+        let mut fatal = None;
+        for prepared in order.complete(first, prepared(first)) {
+            finish_prepared_operation(prepared, &mut authority, &mut send_queue, &mut fatal);
+        }
+        assert!(
+            matches!(first_acknowledged.try_recv(), Ok(Ok(submission)) if submission.key == first)
+        );
+        assert_eq!(send_queue.len(), 1);
+        assert_eq!(send_queue[0].key, first);
         assert!(fatal.is_none());
     }
 
