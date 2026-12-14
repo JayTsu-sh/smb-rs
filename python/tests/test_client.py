@@ -36,16 +36,76 @@ def unique_path():
     return f"python-{uuid4()} % 年报.txt"
 
 
-def remove(client, *paths):
-    for path in paths:
-        try:
-            client.unlink(path)
-        except FileNotFoundError:
-            pass
+class OwnedPaths:
+    def __init__(self):
+        self.paths = set()
+
+    def opened(self, path, file):
+        self.paths.add(path)
+        return file
+
+    def renamed(self, src, dst):
+        self.paths.remove(src)
+        self.paths.add(dst)
+
+    def remove(self, client):
+        for path in tuple(self.paths):
+            try:
+                client.unlink(path)
+            except FileNotFoundError:
+                pass
+            self.paths.remove(path)
+
+    async def remove_async(self, client):
+        for path in tuple(self.paths):
+            try:
+                await client.unlink(path)
+            except FileNotFoundError:
+                pass
+            self.paths.remove(path)
+
+
+def smb_frames(traffic, direction, command, *, success=False):
+    return (
+        data
+        for kind, data in traffic
+        if kind == direction
+        and data[:4] == b"\xfeSMB"
+        and int.from_bytes(data[12:14], "little") == command
+        and (not success or data[8:12] == bytes(4))
+    )
+
+
+async def wait_for_successful_close(traffic, file_id):
+    while True:
+        close_ids = {
+            data[24:32]
+            for data in smb_frames(traffic, "request", 6)
+            if data[72:88] == file_id
+        }
+        if any(
+            data[24:32] in close_ids
+            for data in smb_frames(traffic, "response", 6, success=True)
+        ):
+            return
+        await asyncio.sleep(0.01)
+
+
+def exclusive_create_requests(traffic, candidates):
+    requests = {}
+    for request in smb_frames(traffic, "request", 5):
+        if request[100:104] != (2).to_bytes(4, "little"):
+            continue
+        start = int.from_bytes(request[108:110], "little")
+        length = int.from_bytes(request[110:112], "little")
+        name = request[start : start + length].decode("utf-16-le")
+        if name in candidates:
+            requests[request[24:32]] = name
+    return requests
 
 
 @asynccontextmanager
-async def delay_reply(url, *, command=9, hold=2, traffic=None):
+async def delay_reply(url, *, command=9, hold=2, traffic=None, accepted=None):
     """Forward Samba traffic intact, withholding one successful reply."""
     upstream = urlsplit(url)
     counts = []
@@ -88,6 +148,8 @@ async def delay_reply(url, *, command=9, hold=2, traffic=None):
     async def accept(reader, writer):
         task = asyncio.current_task()
         connections.add(task)
+        if accepted is not None:
+            accepted.append(task)
         try:
             server_reader, server_writer = await asyncio.open_connection(
                 upstream.hostname, upstream.port or 445
@@ -129,12 +191,13 @@ async def delay_reply(url, *, command=9, hold=2, traffic=None):
 @unittest.skipUnless(URL and USERNAME and PASSWORD, "requires a Samba share")
 class SambaTests(unittest.TestCase):
     def test_sync_file_operations(self):
+        owned = OwnedPaths()
         src, dst, child = unique_path(), unique_path(), unique_path()
         payload = b"0123456789abcdef" * 600_000
         with connect() as client:
             try:
                 self.assertEqual(client.stat("").kind, "directory")
-                with client.open_file(src, "x") as file:
+                with owned.opened(src, client.open_file(src, "x")) as file:
                     self.assertEqual(file.write_at(0, payload), len(payload))
                     file.flush()
                     self.assertEqual(file.read_at(0, len(payload) + 8192), payload)
@@ -159,25 +222,47 @@ class SambaTests(unittest.TestCase):
                         b = workers.submit(file.write_at, 8, b"efgh")
                         self.assertEqual((a.result(), b.result()), (4, 4))
                     self.assertEqual(file.read_at(0, 12), b"abcd4567efgh")
-                with client.open_file(dst, "x"):
+                with owned.opened(dst, client.open_file(dst, "x")):
                     pass
                 with self.assertRaises(FileExistsError):
                     client.rename(src, dst)
                 client.rename(src, child)
+                owned.renamed(src, child)
                 client.rename(child, dst, replace=True)
+                owned.renamed(child, dst)
                 self.assertNotIn(child, client.listdir())
                 self.assertEqual(client.stat(dst).size, len(payload))
                 client.unlink(dst)
+                owned.paths.discard(dst)
                 with self.assertRaises(FileNotFoundError):
                     client.stat(dst)
             finally:
-                remove(client, src, dst, child)
+                owned.remove(client)
+
+    def test_exclusive_create_collision_does_not_transfer_cleanup_ownership(self):
+        path = unique_path()
+        fixture = OwnedPaths()
+        attempted = OwnedPaths()
+        with connect() as client:
+            try:
+                with fixture.opened(path, client.open_file(path, "x")) as file:
+                    file.write_at(0, b"original")
+                try:
+                    with self.assertRaises(FileExistsError):
+                        attempted.opened(path, client.open_file(path, "x"))
+                finally:
+                    attempted.remove(client)
+                with client.open_file(path) as file:
+                    self.assertEqual(file.read_at(0, 8), b"original")
+            finally:
+                fixture.remove(client)
 
     def test_client_closes_descendants(self):
+        owned = OwnedPaths()
         path = unique_path()
         with connect() as cleanup, connect() as client:
             try:
-                file = client.open_file(path, "x")
+                file = owned.opened(path, client.open_file(path, "x"))
                 client.close()
                 client.close()
                 file.close()
@@ -186,7 +271,7 @@ class SambaTests(unittest.TestCase):
                 with self.assertRaises(SmbError):
                     client.listdir()
             finally:
-                remove(cleanup, path)
+                owned.remove(cleanup)
 
     def test_invalid_paths_and_modes(self):
         with connect() as client:
@@ -216,21 +301,26 @@ class SambaTests(unittest.TestCase):
     def test_rename_and_unlink_without_file_read_access(self):
         source = Path(LOCAL_SHARE_DIR) / unique_path()
         destination = source.with_name(unique_path())
-        with source.open("xb") as file:
-            file.write(b"not readable by the SMB account")
+        owned = set()
         try:
+            with source.open("xb") as file:
+                owned.add(source)
+                file.write(b"not readable by the SMB account")
             source.chmod(0)
             with connect() as client:
                 with self.assertRaises(PermissionError):
                     client.open_file(source.name)
                 client.rename(source.name, destination.name)
+                owned.remove(source)
+                owned.add(destination)
                 self.assertFalse(source.exists())
                 self.assertTrue(destination.exists())
                 client.unlink(destination.name)
+                owned.remove(destination)
                 self.assertFalse(destination.exists())
         finally:
-            source.unlink(missing_ok=True)
-            destination.unlink(missing_ok=True)
+            for path in owned:
+                path.unlink(missing_ok=True)
 
     @unittest.skipUnless(DOMAIN, "requires a test NTLM domain")
     def test_domain(self):
@@ -252,19 +342,21 @@ class SambaTests(unittest.TestCase):
 
     @unittest.skipUnless(ENCRYPTED_URL, "requires an encryption-only share")
     def test_encrypted_share(self):
+        owned = OwnedPaths()
         path = unique_path()
         with connect(ENCRYPTED_URL) as client:
             try:
-                with client.open_file(path, "x") as file:
+                with owned.opened(path, client.open_file(path, "x")) as file:
                     self.assertEqual(file.write_at(0, b"encrypted"), 9)
                     self.assertEqual(file.read_at(0, 20), b"encrypted")
             finally:
-                remove(client, path)
+                owned.remove(client)
 
 
 @unittest.skipUnless(URL and USERNAME and PASSWORD, "requires a Samba share")
 class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_write_paused_before_native_entry_is_not_sent(self):
+        owned = OwnedPaths()
         path = unique_path()
         paused, release = Event(), Event()
         native_call = client_module._native_call
@@ -285,7 +377,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     await AsyncClient.connect(
                         URL, username=USERNAME, password=PASSWORD, operation_timeout=0.2
                     ) as client,
-                    await client.open_file(path, "x") as file,
+                    owned.opened(path, await client.open_file(path, "x")) as file,
                 ):
                     write = asyncio.create_task(file.write_at(0, b"too late"))
                     try:
@@ -300,12 +392,13 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(observer.stat(path).size, 0)
             finally:
                 release.set()
-                remove(observer, path)
+                owned.remove(observer)
 
     @unittest.skipUnless(
         LOW_CREDITS_URL, "requires a Samba server restricted to 8 credits"
     )
     async def test_large_positioned_io_splits_to_fit_the_server_credit_limit(self):
+        owned = OwnedPaths()
         path = unique_path()
         payload = bytes(range(256)) * 8192
         with connect(LOW_CREDITS_URL) as observer:
@@ -317,20 +410,24 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         password=PASSWORD,
                         operation_timeout=1,
                     ) as client,
-                    await client.open_file(path, "x") as file,
+                    owned.opened(path, await client.open_file(path, "x")) as file,
                 ):
                     self.assertEqual(await file.write_at(17, payload), len(payload))
                     self.assertEqual(await file.read_at(17, len(payload)), payload)
                     self.assertEqual((await client.stat(path)).size, 17 + len(payload))
             finally:
-                remove(observer, path)
+                owned.remove(observer)
 
     async def test_late_create_closes_its_file_id_on_the_same_connection(self):
+        owned = OwnedPaths()
         path = unique_path()
         traffic = []
+        accepted = []
         with connect() as observer:
             try:
-                async with delay_reply(URL, command=5, hold=1, traffic=traffic) as (
+                async with delay_reply(
+                    URL, command=5, hold=1, traffic=traffic, accepted=accepted
+                ) as (
                     url,
                     _,
                     withheld,
@@ -342,44 +439,21 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         operation = asyncio.create_task(client.open_file(path, "x"))
                         await asyncio.wait_for(withheld.wait(), 3)
+                        owned.paths.add(path)
                         with self.assertRaises(TimeoutError) as timeout:
                             await asyncio.wait_for(operation, 3)
                         self.assertTrue(timeout.exception.outcome_unknown)
                         create_reply = next(
-                            data
-                            for direction, data in traffic
-                            if direction == "response"
-                            and data[:4] == b"\xfeSMB"
-                            and data[12:14] == b"\x05\0"
-                            and data[8:12] == bytes(4)
+                            smb_frames(traffic, "response", 5, success=True)
                         )
                         file_id = create_reply[128:144]
                         self.assertEqual(len(file_id), 16)
                         release.set()
-
-                        async def wait_for_close():
-                            while True:
-                                close_ids = {
-                                    data[24:32]
-                                    for direction, data in traffic
-                                    if direction == "request"
-                                    and data[:4] == b"\xfeSMB"
-                                    and data[12:14] == b"\x06\0"
-                                    and data[72:88] == file_id
-                                }
-                                if any(
-                                    direction == "response"
-                                    and data[:4] == b"\xfeSMB"
-                                    and data[8:12] == bytes(4)
-                                    and data[12:14] == b"\x06\0"
-                                    and data[24:32] in close_ids
-                                    for direction, data in traffic
-                                ):
-                                    return
-                                await asyncio.sleep(0.01)
-
-                        await asyncio.wait_for(wait_for_close(), 2)
+                        await asyncio.wait_for(
+                            wait_for_successful_close(traffic, file_id), 2
+                        )
                         self.assertIn(path, await client.listdir())
+                        self.assertEqual(len(accepted), 1)
                         self.assertEqual(observer.stat(path).size, 0)
                     finally:
                         release.set()
@@ -388,13 +462,130 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         except SmbCloseError:
                             pass
             finally:
-                remove(observer, path)
+                owned.remove(observer)
+
+    @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
+    async def test_expired_creates_waiting_for_credits_never_reach_the_wire(self):
+        names = {unique_path() for _ in range(15)}
+        owned = OwnedPaths()
+        traffic = []
+        with connect(LOW_CREDITS_URL) as observer:
+            try:
+                async with delay_reply(
+                    LOW_CREDITS_URL, command=5, hold=1, traffic=traffic
+                ) as (
+                    url,
+                    _,
+                    held,
+                    release,
+                ):
+                    client = await AsyncClient.connect(
+                        url,
+                        username=USERNAME,
+                        password=PASSWORD,
+                        operation_timeout=0.5,
+                    )
+                    try:
+                        tasks = [
+                            asyncio.create_task(client.open_file(name, "x"))
+                            for name in names
+                        ]
+                        await asyncio.wait_for(held.wait(), 3)
+                        results = await asyncio.wait_for(
+                            asyncio.gather(*tasks, return_exceptions=True),
+                            3,
+                        )
+                        self.assertTrue(
+                            all(isinstance(result, TimeoutError) for result in results)
+                        )
+                        sent = set(exclusive_create_requests(traffic, names).values())
+                        self.assertEqual(len(sent), 8)
+                        release.set()
+                        # A successful operation on the same connection proves
+                        # that held replies have reached the owner and restored credits.
+                        await client.listdir()
+                        self.assertEqual(
+                            set(exclusive_create_requests(traffic, names).values()),
+                            sent,
+                        )
+                        self.assertEqual(set(observer.listdir()) & names, sent)
+                        self.assertEqual(
+                            sum(error.outcome_unknown for error in results), 8
+                        )
+                    finally:
+                        release.set()
+                        try:
+                            await client.close()
+                        except SmbCloseError:
+                            pass
+                        requests = exclusive_create_requests(traffic, names)
+                        for reply in smb_frames(traffic, "response", 5, success=True):
+                            if reply[24:32] in requests:
+                                owned.paths.add(requests[reply[24:32]])
+            finally:
+                owned.remove(observer)
+
+    async def test_stat_timeout_closes_handle_during_metadata_probe(self):
+        for close_immediately in (False, True):
+            with self.subTest(close_immediately=close_immediately):
+                path = unique_path()
+                owned = OwnedPaths()
+                traffic = []
+                accepted = []
+                with connect() as observer:
+                    try:
+                        with owned.opened(path, observer.open_file(path, "x")):
+                            pass
+                        async with (
+                            delay_reply(
+                                URL,
+                                command=16,
+                                hold=1,
+                                traffic=traffic,
+                                accepted=accepted,
+                            ) as (url, _, held, release),
+                            await AsyncClient.connect(
+                                url,
+                                username=USERNAME,
+                                password=PASSWORD,
+                                operation_timeout=0.4,
+                            ) as client,
+                        ):
+                            stat = asyncio.create_task(client.stat(path))
+                            closing = None
+                            try:
+                                await asyncio.wait_for(held.wait(), 3)
+                                with self.assertRaises(TimeoutError):
+                                    await asyncio.wait_for(stat, 3)
+                                create_reply = next(
+                                    smb_frames(traffic, "response", 5, success=True)
+                                )
+                                file_id = create_reply[128:144]
+                                self.assertEqual(len(file_id), 16)
+                                if close_immediately:
+                                    closing = asyncio.create_task(client.close())
+                                    await asyncio.sleep(0)
+                            finally:
+                                release.set()
+                            try:
+                                await asyncio.wait_for(
+                                    wait_for_successful_close(traffic, file_id), 2
+                                )
+                                if not close_immediately:
+                                    self.assertEqual((await client.stat(path)).size, 0)
+                                self.assertEqual(len(accepted), 1)
+                            finally:
+                                if closing is not None:
+                                    await closing
+                    finally:
+                        owned.remove(observer)
 
     async def test_rename_acknowledged_before_close_timeout_reports_completion(self):
+        owned = OwnedPaths()
         src, dst = unique_path(), unique_path()
         with connect() as observer:
             try:
-                with observer.open_file(src, "x") as file:
+                with owned.opened(src, observer.open_file(src, "x")) as file:
                     file.write_at(0, b"rename data")
                 # SMB2 Command 6 is CLOSE. The preceding SET_INFO reaches
                 # the client and confirms the rename.
@@ -408,8 +599,11 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(SmbError) as cleanup:
                             await asyncio.wait_for(client.rename(src, dst), 4)
                         error = cleanup.exception
+                        completed = getattr(error, "operation_completed", False)
+                        if completed:
+                            owned.renamed(src, dst)
                         self.assertTrue(withheld.is_set())
-                        self.assertTrue(getattr(error, "operation_completed", False))
+                        self.assertTrue(completed)
                         self.assertFalse(error.outcome_unknown)
                         self.assertEqual((error.operation, error.path), ("rename", src))
                         self.assertIsInstance(error.cleanup_error, TimeoutError)
@@ -420,9 +614,10 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                 with observer.open_file(dst) as file:
                     self.assertEqual(file.read_at(0, 20), b"rename data")
             finally:
-                remove(observer, src, dst)
+                owned.remove(observer)
 
     async def test_close_rejects_write_paused_before_rust(self):
+        owned = OwnedPaths()
         for close_client in (True, False):
             with self.subTest(close_client=close_client):
                 path = unique_path()
@@ -455,7 +650,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         URL, username=USERNAME, password=PASSWORD
                     )
                     try:
-                        file = await client.open_file(path, "x")
+                        file = owned.opened(path, await client.open_file(path, "x"))
                         target = client if close_client else file
                         write = asyncio.create_task(
                             file.write_at(0, b"must not reach Samba")
@@ -480,9 +675,10 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                                 await closing
                     finally:
                         await client.close()
-                        remove(observer, path)
+                        owned.remove(observer)
 
     async def test_close_bypasses_queued_operations_and_rejects_new_ones(self):
+        owned = OwnedPaths()
         for close_client in (True, False):
             with self.subTest(close_client=close_client):
                 path = unique_path()
@@ -496,7 +692,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     )
                     release = Event()
                     try:
-                        file = await client.open_file(path, "x")
+                        file = owned.opened(path, await client.open_file(path, "x"))
                         target = client if close_client else file
                         blocker = executor.submit(release.wait)
                         queued = asyncio.create_task(file.write_at(0, b"queued write"))
@@ -522,15 +718,16 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         release.set()
                         await client.close()
-                        remove(observer, path)
+                        owned.remove(observer)
 
     async def test_async_file_operations_and_loop_affinity(self):
+        owned = OwnedPaths()
         src, dst = unique_path(), unique_path()
         async with await AsyncClient.connect(
             URL, username=USERNAME, password=PASSWORD
         ) as client:
             try:
-                async with await client.open_file(src, "x") as file:
+                async with owned.opened(src, await client.open_file(src, "x")) as file:
                     self.assertEqual(
                         await asyncio.gather(
                             file.write_at(0, bytearray(b"abc")),
@@ -544,19 +741,18 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(src, await client.listdir())
                 self.assertEqual((await client.stat(src)).size, 6)
                 await client.rename(src, dst)
+                owned.renamed(src, dst)
                 await client.unlink(dst)
+                owned.paths.discard(dst)
                 with self.assertRaises(FileNotFoundError):
                     await client.stat(dst)
                 with self.assertRaisesRegex(RuntimeError, "event loop"):
                     await asyncio.to_thread(lambda: asyncio.run(client.listdir()))
             finally:
-                for path in (src, dst):
-                    try:
-                        await client.unlink(path)
-                    except FileNotFoundError:
-                        pass
+                await owned.remove_async(client)
 
     async def test_cancelled_admitted_write_settles_before_close(self):
+        owned = OwnedPaths()
         name = unique_path()
         with connect() as observer:
             try:
@@ -570,7 +766,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         url, username=USERNAME, password=PASSWORD
                     )
                     try:
-                        file = await client.open_file(name, "x")
+                        file = owned.opened(name, await client.open_file(name, "x"))
                         task = asyncio.create_task(file.write_at(0, b"settled"))
                         try:
                             await asyncio.wait_for(withheld.wait(), 2)
@@ -591,9 +787,10 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                 with observer.open_file(name) as opened:
                     self.assertEqual(opened.read_at(0, 10), b"settled")
             finally:
-                remove(observer, name)
+                owned.remove(observer)
 
     async def test_queued_read_and_write_expire_without_admission(self):
+        owned = OwnedPaths()
         path = unique_path()
         with (
             ThreadPoolExecutor(1) as executor,
@@ -604,7 +801,9 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
             ) as client:
                 release = Event()
                 try:
-                    async with await client.open_file(path, "x") as file:
+                    async with owned.opened(
+                        path, await client.open_file(path, "x")
+                    ) as file:
                         blocker = executor.submit(release.wait)
                         try:
                             for call, operation in (
@@ -628,9 +827,10 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                             release.set()
                     self.assertEqual((await client.stat(path)).size, 0)
                 finally:
-                    await client.unlink(path)
+                    await owned.remove_async(client)
 
     async def test_real_write_timeout_after_an_acknowledged_chunk(self):
+        owned = OwnedPaths()
         path = unique_path()
         payload = b"abcdef0123456789" * (1536 * 1024)
         with connect() as observer:
@@ -640,7 +840,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         url, username=USERNAME, password=PASSWORD, operation_timeout=2
                     )
                     try:
-                        file = await client.open_file(path, "x")
+                        file = owned.opened(path, await client.open_file(path, "x"))
                         with self.assertRaises(TimeoutError) as timed_out:
                             await asyncio.wait_for(file.write_at(0, payload), 6)
                         failure = timed_out.exception
@@ -669,7 +869,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         except SmbCloseError:
                             pass
             finally:
-                remove(observer, path)
+                owned.remove(observer)
 
 
 class ContractTests(unittest.TestCase):

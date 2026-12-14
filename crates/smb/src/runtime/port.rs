@@ -29,7 +29,7 @@ use crate::{
     client::{Client as ProtocolClient, ClientConfig as ProtocolClientConfig, UncPath},
     resource::{
         Directory as ProtocolDirectory, File as ProtocolFile, FileCreateArgs, Pipe as ProtocolPipe,
-        Resource as ProtocolResource, file::FileOperationOptions,
+        Resource as ProtocolResource, ResourceHandle, file::FileOperationOptions,
     },
     session::{
         Session as ProtocolSession,
@@ -183,7 +183,7 @@ impl RuntimeSession {
         let share = Arc::new(self.inner.tree_connect(&target).await?);
         Ok(RuntimeShare {
             inner: share,
-            security_cleanup: SecurityCleanup::new(),
+            resource_cleanup: ResourceCleanup::new(),
         })
     }
 
@@ -194,7 +194,7 @@ impl RuntimeSession {
 
 pub(crate) struct RuntimeShare {
     inner: Arc<ProtocolShare>,
-    security_cleanup: SecurityCleanup,
+    resource_cleanup: ResourceCleanup,
 }
 
 pub(crate) enum RuntimeResource {
@@ -203,43 +203,47 @@ pub(crate) enum RuntimeResource {
     Pipe(RuntimePipe),
 }
 
-struct SecurityResourceGuard {
-    resource: Option<RuntimeResource>,
-    cleanup: SecurityCleanup,
+struct ResourceGuard {
+    resource: Option<ProtocolResource>,
+    cleanup: ResourceCleanup,
 }
 
-impl SecurityResourceGuard {
-    fn new(resource: RuntimeResource, cleanup: SecurityCleanup) -> Self {
+impl ResourceGuard {
+    fn new(resource: ProtocolResource, cleanup: ResourceCleanup) -> Self {
         Self {
             resource: Some(resource),
             cleanup,
         }
     }
 
-    fn resource(&self) -> crate::Result<&RuntimeResource> {
+    fn handle(&self) -> crate::Result<&ResourceHandle> {
         self.resource
             .as_ref()
-            .ok_or_else(|| Error::InvalidState("security resource was already closed".to_string()))
+            .and_then(ProtocolResource::handle)
+            .ok_or_else(|| Error::InvalidState("guarded resource was already closed".to_string()))
     }
 
-    async fn close(mut self) -> crate::Result<()> {
-        let resource = self.resource.take().ok_or_else(|| {
-            Error::InvalidState("security resource was already closed".to_string())
-        })?;
-        let cleanup = self.cleanup.spawn(close_security_resource(resource));
-        cleanup.await.map_err(|error| {
-            Error::InvalidState(format!("security resource cleanup task failed: {error}"))
-        })?
+    fn into_resource(mut self) -> crate::Result<ProtocolResource> {
+        self.resource
+            .take()
+            .ok_or_else(|| Error::InvalidState("guarded resource was already closed".to_string()))
+    }
+
+    async fn close(self) -> crate::Result<()> {
+        let tracker = self.cleanup.clone();
+        let resource = self.into_resource()?;
+        let cleanup = tracker.spawn(close_guarded_resource(resource));
+        cleanup.await?
     }
 }
 
 #[derive(Clone)]
-struct SecurityCleanup {
+struct ResourceCleanup {
     tasks: TaskTracker,
     runtime: tokio::runtime::Handle,
 }
 
-impl SecurityCleanup {
+impl ResourceCleanup {
     fn new() -> Self {
         Self {
             tasks: TaskTracker::new(),
@@ -261,46 +265,35 @@ impl SecurityCleanup {
     }
 }
 
-impl Drop for SecurityResourceGuard {
+impl Drop for ResourceGuard {
     fn drop(&mut self) {
         let Some(resource) = self.resource.take() else {
             return;
         };
-        let cleanup = self.cleanup.spawn(close_security_resource(resource));
+        let cleanup = self.cleanup.spawn(close_guarded_resource(resource));
         std::mem::drop(cleanup);
     }
 }
 
-async fn close_security_resource(resource: RuntimeResource) -> crate::Result<()> {
-    let result = resource.close().await;
+async fn close_guarded_resource(resource: ProtocolResource) -> crate::Result<()> {
+    let handle = resource
+        .handle()
+        .ok_or_else(|| Error::InvalidState("guarded resource has no handle".into()))?;
+    let result = handle.close().await;
     if let Err(error) = &result {
-        tracing::warn!(?error, "security resource cleanup failed");
+        tracing::warn!(?error, "resource cleanup failed");
     }
     result
 }
 
-impl RuntimeResource {
-    async fn query_security(&self, dacl: bool) -> crate::Result<SecurityDescriptor> {
-        match self {
-            Self::File(file) => file.query_security(dacl).await,
-            Self::Directory(directory) => directory.query_security(dacl).await,
-            Self::Pipe(pipe) => pipe.query_security(dacl).await,
-        }
-    }
-
-    async fn set_security(&self, descriptor: SecurityDescriptor, dacl: bool) -> crate::Result<()> {
-        match self {
-            Self::File(file) => file.set_security(descriptor, dacl).await,
-            Self::Directory(directory) => directory.set_security(descriptor, dacl).await,
-            Self::Pipe(pipe) => pipe.set_security(descriptor, dacl).await,
-        }
-    }
-
-    async fn close(&self) -> crate::Result<()> {
-        match self {
-            Self::File(file) => file.close().await,
-            Self::Directory(directory) => directory.close().await,
-            Self::Pipe(pipe) => pipe.close().await,
+impl From<ProtocolResource> for RuntimeResource {
+    fn from(resource: ProtocolResource) -> Self {
+        match resource {
+            ProtocolResource::File(file) => Self::File(RuntimeFile { inner: file }),
+            ProtocolResource::Directory(directory) => Self::Directory(RuntimeDirectory {
+                inner: Arc::new(directory),
+            }),
+            ProtocolResource::Pipe(pipe) => Self::Pipe(RuntimePipe { inner: pipe }),
         }
     }
 }
@@ -322,53 +315,42 @@ impl RuntimeShare {
         self.inner.object_token().identity()
     }
 
-    pub(crate) async fn open_resource(&self, path: &str) -> crate::Result<RuntimeResource> {
-        let resource = self
-            .inner
-            .create(
-                path,
-                &FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true)),
-            )
-            .await?;
-        Ok(match resource {
-            ProtocolResource::File(file) => RuntimeResource::File(RuntimeFile { inner: file }),
-            ProtocolResource::Directory(directory) => {
-                RuntimeResource::Directory(RuntimeDirectory {
-                    inner: Arc::new(directory),
-                })
-            }
-            ProtocolResource::Pipe(pipe) => RuntimeResource::Pipe(RuntimePipe { inner: pipe }),
-        })
+    pub(crate) async fn open_resource(
+        &self,
+        path: &str,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<RuntimeResource> {
+        let args = FileCreateArgs {
+            request_deadline,
+            ..FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true))
+        };
+        self.inner
+            .create(path, &args)
+            .await
+            .map(RuntimeResource::from)
     }
 
     pub(crate) async fn open_metadata_resource(
         &self,
         path: &str,
         write_attributes: bool,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeResource> {
         let access = FileAccessMask::new()
             .with_file_read_attributes(true)
             .with_file_write_attributes(write_attributes);
         let args = FileCreateArgs {
+            request_deadline,
             options: CreateOptions::new().with_open_reparse_point(true),
             ..FileCreateArgs::make_open_existing(access)
         };
         let resource = self.inner.create(path, &args).await?;
-        if let Some(handle) = resource.handle()
-            && let Err(error) = metadata::reject_reparse(handle).await
-        {
-            let _ = handle.close().await;
+        let guard = ResourceGuard::new(resource, self.resource_cleanup.clone());
+        if let Err(error) = metadata::reject_reparse(guard.handle()?).await {
+            let _ = guard.close().await;
             return Err(error);
         }
-        Ok(match resource {
-            ProtocolResource::File(file) => RuntimeResource::File(RuntimeFile { inner: file }),
-            ProtocolResource::Directory(directory) => {
-                RuntimeResource::Directory(RuntimeDirectory {
-                    inner: Arc::new(directory),
-                })
-            }
-            ProtocolResource::Pipe(pipe) => RuntimeResource::Pipe(RuntimePipe { inner: pipe }),
-        })
+        guard.into_resource().map(RuntimeResource::from)
     }
 
     pub(crate) async fn open_security_resource(
@@ -376,21 +358,26 @@ impl RuntimeShare {
         path: &str,
         read_control: bool,
         write_dacl: bool,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeResource> {
+        self.open_security_handle(path, read_control, write_dacl, request_deadline)
+            .await
+            .map(RuntimeResource::from)
+    }
+
+    async fn open_security_handle(
+        &self,
+        path: &str,
+        read_control: bool,
+        write_dacl: bool,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<ProtocolResource> {
         let access = security_resource_access(read_control, write_dacl);
-        let resource = self
-            .inner
-            .create(path, &FileCreateArgs::make_open_existing(access))
-            .await?;
-        Ok(match resource {
-            ProtocolResource::File(file) => RuntimeResource::File(RuntimeFile { inner: file }),
-            ProtocolResource::Directory(directory) => {
-                RuntimeResource::Directory(RuntimeDirectory {
-                    inner: Arc::new(directory),
-                })
-            }
-            ProtocolResource::Pipe(pipe) => RuntimeResource::Pipe(RuntimePipe { inner: pipe }),
-        })
+        let args = FileCreateArgs {
+            request_deadline,
+            ..FileCreateArgs::make_open_existing(access)
+        };
+        self.inner.create(path, &args).await
     }
 
     pub(crate) async fn query_path_security(
@@ -398,11 +385,11 @@ impl RuntimeShare {
         path: &str,
         dacl: bool,
     ) -> crate::Result<SecurityDescriptor> {
-        let resource = SecurityResourceGuard::new(
-            self.open_security_resource(path, true, false).await?,
-            self.security_cleanup.clone(),
+        let resource = ResourceGuard::new(
+            self.open_security_handle(path, true, false, None).await?,
+            self.resource_cleanup.clone(),
         );
-        let result = resource.resource()?.query_security(dacl).await;
+        let result = query_security(resource.handle()?, dacl).await;
         let close = resource.close().await;
         match result {
             Err(error) => Err(error),
@@ -419,11 +406,11 @@ impl RuntimeShare {
         descriptor: SecurityDescriptor,
         dacl: bool,
     ) -> crate::Result<()> {
-        let resource = SecurityResourceGuard::new(
-            self.open_security_resource(path, false, dacl).await?,
-            self.security_cleanup.clone(),
+        let resource = ResourceGuard::new(
+            self.open_security_handle(path, false, dacl, None).await?,
+            self.resource_cleanup.clone(),
         );
-        let result = resource.resource()?.set_security(descriptor, dacl).await;
+        let result = set_security(resource.handle()?, descriptor, dacl).await;
         let close = resource.close().await;
         result?;
         close
@@ -435,8 +422,10 @@ impl RuntimeShare {
         mode: OpenMode,
         access: FileAccess,
         persistent_timeout_millis: Option<u32>,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeFile> {
         let mut args = file_create_args(mode, access);
+        args.request_deadline = request_deadline;
         args.options.set_non_directory_file(true);
         if let Some(timeout) = persistent_timeout_millis {
             args = args.with_durable(crate::resource::DurableOpenRequest::persistent(
@@ -456,10 +445,12 @@ impl RuntimeShare {
         &self,
         path: &str,
         timestamp: u64,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeFile> {
-        let args =
+        let mut args =
             FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true))
                 .with_timewarp(smb_dtyp::binrw_util::prelude::FileTime::from(timestamp));
+        args.request_deadline = request_deadline;
         match self.inner.create(path, &args).await? {
             ProtocolResource::File(file) => Ok(RuntimeFile { inner: file }),
             _ => Err(Error::InvalidState(
@@ -473,8 +464,10 @@ impl RuntimeShare {
         path: &str,
         create: bool,
         access: DirectoryAccess,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeDirectory> {
-        let args = directory_create_args(create, access);
+        let mut args = directory_create_args(create, access);
+        args.request_deadline = request_deadline;
         match self.inner.create(path, &args).await? {
             ProtocolResource::Directory(directory) => Ok(RuntimeDirectory {
                 inner: Arc::new(directory),
@@ -485,12 +478,16 @@ impl RuntimeShare {
         }
     }
 
-    pub(crate) async fn open_pipe(&self, name: &str) -> crate::Result<RuntimePipe> {
-        match self
-            .inner
-            .create(name, &FileCreateArgs::make_pipe())
-            .await?
-        {
+    pub(crate) async fn open_pipe(
+        &self,
+        name: &str,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<RuntimePipe> {
+        let args = FileCreateArgs {
+            request_deadline,
+            ..FileCreateArgs::make_pipe()
+        };
+        match self.inner.create(name, &args).await? {
             ProtocolResource::Pipe(pipe) => Ok(RuntimePipe { inner: pipe }),
             _ => Err(Error::InvalidState(
                 "server returned a non-pipe resource".into(),
@@ -499,7 +496,7 @@ impl RuntimeShare {
     }
 
     pub(crate) async fn close(&self) -> crate::Result<()> {
-        self.security_cleanup.close_and_wait().await;
+        self.resource_cleanup.close_and_wait().await;
         self.inner.disconnect().await
     }
 }

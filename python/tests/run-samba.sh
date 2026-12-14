@@ -116,6 +116,9 @@ if [[ ${SMB_TEST_RUN_RUST_CREDIT_ROLLBACK:-0} == 1 ]]; then
     cargo test --locked -p smb --all-features --lib \
         connection::live_credit_rollback::repeatedly_reuse_unsent_ids_on_the_same_samba_connection \
         -- --ignored --exact
+    cargo test --locked -p smb --all-features --lib \
+        client::smb_client::tests::distinct_samba_ports_use_distinct_connections \
+        -- --ignored --exact
 fi
 
 for interpreter in "$@"; do

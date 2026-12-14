@@ -752,47 +752,10 @@ impl Share {
                         "resource open permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                let resource = self.inner.runtime.open_resource(path.as_str()).await?;
-                self.record_resource_open();
-                Ok(match resource {
-                    RuntimeResource::File(inner) => Resource::File(Box::new(File {
-                        inner,
-                        close_authority: FileCloseAuthority::new(),
-                        info: OpenInfo::new(OpenKind::File, path.as_str()),
-                    })),
-                    RuntimeResource::Directory(inner) => Resource::Directory(Directory {
-                        inner,
-                        close_authority: FileCloseAuthority::new(),
-                        info: OpenInfo::new(OpenKind::Directory, path.as_str()),
-                    }),
-                    RuntimeResource::Pipe(inner) => Resource::Pipe(Pipe {
-                        inner,
-                        close_authority: FileCloseAuthority::new(),
-                        info: OpenInfo::new(OpenKind::Pipe, path.as_str()),
-                    }),
-                })
-            })
-        })
-    }
-
-    pub fn open_security<'a>(
-        &'a self,
-        path: &SharePath,
-        options: SecurityOpenOptions,
-    ) -> Operation<'a, Resource> {
-        let path = path.clone();
-        Operation::new(move |context| {
-            Box::pin(async move {
-                context.remaining()?;
-                if context.replay != ReplayPolicy::Never {
-                    return Err(Error::UnsupportedOperation(
-                        "security open permits only ReplayPolicy::Never".into(),
-                    ));
-                }
                 let resource = self
                     .inner
                     .runtime
-                    .open_security_resource(path.as_str(), true, options.writes_dacl())
+                    .open_resource(path.as_str(), context.request_deadline)
                     .await?;
                 self.record_resource_open();
                 Ok(match resource {
@@ -814,6 +777,54 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
+    }
+
+    pub fn open_security<'a>(
+        &'a self,
+        path: &SharePath,
+        options: SecurityOpenOptions,
+    ) -> Operation<'a, Resource> {
+        let path = path.clone();
+        Operation::new(move |context| {
+            Box::pin(async move {
+                context.remaining()?;
+                if context.replay != ReplayPolicy::Never {
+                    return Err(Error::UnsupportedOperation(
+                        "security open permits only ReplayPolicy::Never".into(),
+                    ));
+                }
+                let resource = self
+                    .inner
+                    .runtime
+                    .open_security_resource(
+                        path.as_str(),
+                        true,
+                        options.writes_dacl(),
+                        context.request_deadline,
+                    )
+                    .await?;
+                self.record_resource_open();
+                Ok(match resource {
+                    RuntimeResource::File(inner) => Resource::File(Box::new(File {
+                        inner,
+                        close_authority: FileCloseAuthority::new(),
+                        info: OpenInfo::new(OpenKind::File, path.as_str()),
+                    })),
+                    RuntimeResource::Directory(inner) => Resource::Directory(Directory {
+                        inner,
+                        close_authority: FileCloseAuthority::new(),
+                        info: OpenInfo::new(OpenKind::Directory, path.as_str()),
+                    }),
+                    RuntimeResource::Pipe(inner) => Resource::Pipe(Pipe {
+                        inner,
+                        close_authority: FileCloseAuthority::new(),
+                        info: OpenInfo::new(OpenKind::Pipe, path.as_str()),
+                    }),
+                })
+            })
+        })
+        .with_engine_deadline()
     }
 
     pub fn open_file<'a>(
@@ -838,6 +849,7 @@ impl Share {
                         options.mode,
                         options.access,
                         options.persistent_timeout_millis,
+                        context.request_deadline,
                     )
                     .await?;
                 self.record_resource_open();
@@ -848,6 +860,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn open_file_at_version<'a>(
@@ -868,7 +881,7 @@ impl Share {
                 let inner = self
                     .inner
                     .runtime
-                    .open_file_at_version(path.as_str(), timestamp)
+                    .open_file_at_version(path.as_str(), timestamp, context.request_deadline)
                     .await?;
                 self.record_resource_open();
                 Ok(File {
@@ -878,6 +891,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn open_directory<'a>(
@@ -897,7 +911,12 @@ impl Share {
                 let inner = self
                     .inner
                     .runtime
-                    .open_directory(path.as_create_name(), options.create, options.access)
+                    .open_directory(
+                        path.as_create_name(),
+                        options.create,
+                        options.access,
+                        context.request_deadline,
+                    )
                     .await?;
                 self.record_resource_open();
                 Ok(Directory {
@@ -907,6 +926,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn open_pipe<'a>(&'a self, name: &PipeName) -> Operation<'a, Pipe> {
@@ -919,7 +939,11 @@ impl Share {
                         "pipe open permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                let inner = self.inner.runtime.open_pipe(name.as_str()).await?;
+                let inner = self
+                    .inner
+                    .runtime
+                    .open_pipe(name.as_str(), context.request_deadline)
+                    .await?;
                 self.record_resource_open();
                 Ok(Pipe {
                     inner,
@@ -928,6 +952,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn close(&self) -> Operation<'_, CloseReport> {

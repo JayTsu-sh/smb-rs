@@ -30,6 +30,7 @@ pub enum ReplayPolicy {
 pub(crate) struct OperationContext {
     pub(crate) deadline: Option<Deadline>,
     pub(crate) request_deadline: Option<RequestDeadline>,
+    handoff_deadline: bool,
     uncertain_deadline: bool,
     pub(crate) cancellation: CancelToken,
     pub(crate) replay: ReplayPolicy,
@@ -63,6 +64,13 @@ impl OperationContext {
 type Start<'a, T> =
     Box<dyn FnOnce(OperationContext) -> BoxFuture<'a, crate::Result<T>> + Send + 'a>;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DeadlinePolicy {
+    Outer,
+    InitialRequest,
+    Engine,
+}
+
 /// A lazy domain operation. Constructing or dropping it before first poll has
 /// no protocol side effect.
 #[must_use = "operations do nothing until polled or awaited"]
@@ -73,7 +81,7 @@ pub struct Operation<'a, T> {
     external_cancellation: Option<CancelToken>,
     cancellation: CancelToken,
     replay: ReplayPolicy,
-    engine_deadline: bool,
+    deadline_policy: DeadlinePolicy,
     uncertain_deadline: bool,
     started: bool,
     completed: bool,
@@ -90,7 +98,7 @@ impl<'a, T> Operation<'a, T> {
             external_cancellation: None,
             cancellation: CancelToken::new(),
             replay: ReplayPolicy::Never,
-            engine_deadline: false,
+            deadline_policy: DeadlinePolicy::Outer,
             uncertain_deadline: false,
             started: false,
             completed: false,
@@ -113,7 +121,14 @@ impl<'a, T> Operation<'a, T> {
     /// Hold an outer deadline until this single request is admitted, then
     /// let the request engine report the terminal result.
     pub(crate) fn with_engine_deadline(mut self) -> Self {
-        self.engine_deadline = true;
+        self.deadline_policy = DeadlinePolicy::Engine;
+        self
+    }
+
+    /// Give the initial request the operation deadline while keeping the
+    /// outer timer active for subsequent work.
+    pub(crate) fn with_initial_request_deadline(mut self) -> Self {
+        self.deadline_policy = DeadlinePolicy::InitialRequest;
         self
     }
 
@@ -177,8 +192,9 @@ impl<'a, T: 'a> Future for Operation<'a, T> {
                 deadline: self.deadline,
                 request_deadline: self
                     .deadline
-                    .filter(|_| self.engine_deadline)
+                    .filter(|_| self.deadline_policy != DeadlinePolicy::Outer)
                     .map(RequestDeadline::new),
+                handoff_deadline: self.deadline_policy == DeadlinePolicy::Engine,
                 uncertain_deadline: self.uncertain_deadline,
                 cancellation: self.cancellation.clone(),
                 replay: self.replay,
@@ -220,6 +236,7 @@ async fn run_bounded<T>(
     let deadline = context.deadline;
     let started = Instant::now();
     let request_deadline = context.request_deadline.clone();
+    let handoff_deadline = context.handoff_deadline;
     let deadline_wait = async move {
         match deadline {
             Some(deadline) => {
@@ -227,7 +244,7 @@ async fn run_bounded<T>(
             }
             None => std::future::pending().await,
         }
-        if request_deadline.is_some_and(|deadline| !deadline.claim()) {
+        if handoff_deadline && request_deadline.is_some_and(|deadline| !deadline.claim()) {
             // The engine now owns timeout classification. Keep polling its
             // result past the deadline without interrupting its settlement.
             std::future::pending::<()>().await;
@@ -352,6 +369,7 @@ mod tests {
             let context = OperationContext {
                 deadline: None,
                 request_deadline: None,
+                handoff_deadline: false,
                 uncertain_deadline: false,
                 cancellation: token.clone(),
                 replay: public,

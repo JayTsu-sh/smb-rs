@@ -1,4 +1,4 @@
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use smb_transport::{TransportError, utils::TransportUtils};
 use tokio::sync::RwLock;
@@ -13,7 +13,7 @@ use super::config::ClientConfig;
 /// only deduplicates physical server connections and closes those it owns.
 pub struct Client {
     config: ClientConfig,
-    connections: RwLock<HashMap<IpAddr, Arc<Connection>>>,
+    connections: RwLock<HashMap<(String, SocketAddr), Arc<Connection>>>,
 }
 
 impl Client {
@@ -45,15 +45,23 @@ impl Client {
     async fn connect_address(
         &self,
         server: &str,
-        server_address: std::net::SocketAddr,
+        mut server_address: SocketAddr,
     ) -> crate::Result<Arc<Connection>> {
-        let address = server_address.ip();
-        if let Some(connection) = self.connections.read().await.get(&address).cloned() {
+        if server_address.port() == 0 {
+            let config = &self.config.connection;
+            server_address.set_port(
+                config
+                    .port
+                    .unwrap_or_else(|| config.transport.default_port()),
+            );
+        }
+        let key = (server_identity(server).to_ascii_lowercase(), server_address);
+        if let Some(connection) = self.connections.read().await.get(&key).cloned() {
             return Ok(connection);
         }
 
         let connection = Arc::new(Connection::build(
-            server,
+            &key.0,
             server_address,
             self.config.client_guid,
             ConnectionConfig {
@@ -63,12 +71,12 @@ impl Client {
         connection.connect().await?;
 
         let mut connections = self.connections.write().await;
-        if let Some(existing) = connections.get(&address).cloned() {
+        if let Some(existing) = connections.get(&key).cloned() {
             drop(connections);
             connection.close().await.ok();
             return Ok(existing);
         }
-        connections.insert(address, connection.clone());
+        connections.insert(key, connection.clone());
         Ok(connection)
     }
 
@@ -93,5 +101,46 @@ impl Client {
 impl Default for Client {
     fn default() -> Self {
         Self::new(ClientConfig::default())
+    }
+}
+
+/// The DNS name or IP literal is also the server identity used by SMB.
+fn server_identity(endpoint: &str) -> &str {
+    if let Some(bracketed) = endpoint.strip_prefix('[')
+        && let Some((host, _)) = bracketed.split_once(']')
+    {
+        return host;
+    }
+    if endpoint.bytes().filter(|&byte| byte == b':').count() == 1
+        && let Some((host, _)) = endpoint.split_once(':')
+    {
+        return host;
+    }
+    endpoint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_identity_is_independent_of_explicit_port() {
+        assert_eq!(server_identity("server.example:1445"), "server.example");
+        assert_eq!(server_identity("[::1]:1445"), "::1");
+        assert_eq!(server_identity("::1"), "::1");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the two signed Samba endpoints from python/tests/run-samba.sh"]
+    async fn distinct_samba_ports_use_distinct_connections() {
+        let second = std::env::var("SMB_TEST_LOW_CREDITS_ADDRESS").unwrap();
+        let client = Client::default();
+        let first = client.connect("127.0.0.1:1445").await.unwrap();
+        let other = client.connect(&second).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&other, &client.connect(&second).await.unwrap()));
+        let named = client.connect("localhost:1445").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &named));
+        client.close().await.unwrap();
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
-use crate::NativeError;
+use crate::error::BindingError;
 
 #[derive(Default)]
 pub(crate) struct Admission {
@@ -68,15 +68,7 @@ impl NativeOperation {
         if self.permits.is_some() {
             return Err(PyRuntimeError::new_err("operation was already admitted"));
         }
-        let closed = || {
-            NativeError::new_err((
-                "other",
-                "SMB handle is closing or closed",
-                None::<u32>,
-                false,
-                completed_bytes,
-            ))
-        };
+        let closed = || BindingError::Closed { completed_bytes };
         let client = client.enter().ok_or_else(closed)?;
         let file = match file {
             Some(file) => Some(file.enter().ok_or_else(closed)?),

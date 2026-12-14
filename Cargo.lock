@@ -2419,6 +2419,7 @@ dependencies = [
  "bytes",
  "pyo3",
  "smb",
+ "thiserror",
  "tokio",
 ]
 

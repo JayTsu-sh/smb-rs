@@ -17,7 +17,9 @@ use crate::error::NetworkFailure;
 use crate::session::SessionAndChannel;
 use futures_core::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use smb_msg::{CloseRequest as SmbCloseRequest, FileId, RequestContent, ResponseContent, Status};
+use smb_msg::{
+    CloseRequest as SmbCloseRequest, Command, FileId, RequestContent, ResponseContent, Status,
+};
 use smb_transport::{
     SendFrame, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError, TransportFrame,
 };
@@ -679,9 +681,14 @@ enum ControlCommand {
 struct WriteCommand {
     key: RequestKey,
     members: Arc<[RequestKey]>,
-    frame: SendFrame,
+    payload: WritePayload,
     cancel_before_write: CancellationToken,
     start_deadline: Option<Instant>,
+}
+
+enum WritePayload {
+    Sealed(SendFrame),
+    Compound(Vec<CommandRequest>),
 }
 
 struct PreparedOperation {
@@ -727,6 +734,7 @@ type ReadStepFuture = BoxFuture<'static, std::thread::Result<ReadStep>>;
 
 enum WriteStepResult {
     Cancelled,
+    PreparationFailed(crate::Error),
     DeadlineBeforeSend,
     Sent {
         bytes: usize,
@@ -797,7 +805,11 @@ async fn next_read(read: &mut Option<ReadStepFuture>) -> std::thread::Result<Rea
     completion
 }
 
-fn write_step(mut transport: Box<dyn SmbTransportWrite>, command: WriteCommand) -> ActiveWrite {
+fn write_step(
+    mut transport: Box<dyn SmbTransportWrite>,
+    command: WriteCommand,
+    wire: Arc<WirePipeline>,
+) -> ActiveWrite {
     let key = command.key;
     let progressed = Arc::new(AtomicUsize::new(0));
     let progress_ready = Arc::new(Notify::new());
@@ -811,6 +823,29 @@ fn write_step(mut transport: Box<dyn SmbTransportWrite>, command: WriteCommand) 
             };
         }
 
+        // Compound commands remain editable in the queue and are sealed only
+        // once. Crypto can yield here while the owner services I/O and control.
+        let frame = match command.payload {
+            WritePayload::Sealed(frame) => frame,
+            WritePayload::Compound(mut requests) => {
+                let prepared = tokio::select! {
+                    biased;
+                    _ = command.cancel_before_write.cancelled() => {
+                        return WriteStep { transport, result: WriteStepResult::Cancelled };
+                    }
+                    prepared = wire.transform_outgoing_compound(&mut requests) => prepared,
+                };
+                match prepared {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        return WriteStep {
+                            transport,
+                            result: WriteStepResult::PreparationFailed(error),
+                        };
+                    }
+                }
+            }
+        };
         let callback_progressed = Arc::clone(&future_progressed);
         let mut observe = move |bytes| {
             callback_progressed.fetch_add(bytes, Ordering::Relaxed);
@@ -820,7 +855,7 @@ fn write_step(mut transport: Box<dyn SmbTransportWrite>, command: WriteCommand) 
             result,
         };
         let result = {
-            let send = transport.send_with_progress(&command.frame, &mut observe);
+            let send = transport.send_with_progress(&frame, &mut observe);
             tokio::pin!(send);
             enum SendPoll {
                 Expired,
@@ -1090,12 +1125,10 @@ async fn owner_task(
             waiting_compound = process_compound_admission(
                 command,
                 clock.now(),
-                &wire,
                 &mut authority,
                 &mut send_queue,
                 &mut fatal,
-            )
-            .await;
+            );
             if waiting_compound.is_none() {
                 credit_bypasses = 0;
             }
@@ -1200,12 +1233,10 @@ async fn owner_task(
             waiting_compound = process_compound_admission(
                 command,
                 clock.now(),
-                &wire,
                 &mut authority,
                 &mut send_queue,
                 &mut fatal,
-            )
-            .await;
+            );
         }
         let now = clock.now();
         if authority
@@ -1223,6 +1254,7 @@ async fn owner_task(
             &mut active_write,
             &mut authority,
             &mut send_queue,
+            &wire,
         );
 
         if close_request.is_some() || fatal.is_some() {
@@ -1361,6 +1393,21 @@ async fn owner_task(
                     Ok(step) => {
                         write = Some(step.transport);
                         match step.result {
+                            WriteStepResult::PreparationFailed(error) => {
+                                tracing::warn!(?error, "unable to prepare compound for transport");
+                                authority.frame_cancellations.remove(&key);
+                                if let Some(members) = authority.frame_members.remove(&key) {
+                                    for member in members.iter().copied() {
+                                        authority.early_responses.remove(&member);
+                                        if let Some(now) = authority.deferred_cancellations.remove(&member) {
+                                            settle_request_event(&mut authority, OwnerEvent::Cancel { key: member, now });
+                                            authority.state.reduce(OwnerEvent::WriteAborted { key: member });
+                                        } else {
+                                            settle_request_event(&mut authority, OwnerEvent::PrepareFailed { key: member });
+                                        }
+                                    }
+                                }
+                            }
                             WriteStepResult::DeadlineBeforeSend => {
                                 advance_deadlines(clock.now(), &mut authority, &mut send_queue);
                                 process_io(
@@ -1481,7 +1528,7 @@ async fn owner_task(
             }
             command = compound_rx.recv(), if !compound_rx.is_closed() && waiting_compound.is_none() && waiting_operations.is_empty() && preparation_order.is_empty() => {
                 if let Some(command) = command {
-                    waiting_compound = process_compound_admission(command, clock.now(), &wire, &mut authority, &mut send_queue, &mut fatal).await;
+                    waiting_compound = process_compound_admission(command, clock.now(), &mut authority, &mut send_queue, &mut fatal);
                 }
             },
             _ = &mut deadline_sleep => {
@@ -1780,7 +1827,7 @@ async fn process_operation_admission(
         send_queue.push_back(WriteCommand {
             key,
             members: Arc::from([key]),
-            frame,
+            payload: WritePayload::Sealed(frame),
             cancel_before_write: CancellationToken::new(),
             start_deadline,
         });
@@ -1911,7 +1958,7 @@ fn finish_prepared_operation(
     send_queue.push_back(WriteCommand {
         key,
         members: Arc::from([key]),
-        frame,
+        payload: WritePayload::Sealed(frame),
         cancel_before_write: CancellationToken::new(),
         start_deadline: prepared.start_deadline,
     });
@@ -1921,10 +1968,9 @@ fn finish_prepared_operation(
     }
 }
 
-async fn process_compound_admission(
+fn process_compound_admission(
     command: CompoundAdmission,
     now: MonotonicTime,
-    wire: &WirePipeline,
     authority: &mut RequestAuthority,
     send_queue: &mut VecDeque<WriteCommand>,
     fatal: &mut Option<RuntimeError>,
@@ -2014,21 +2060,6 @@ async fn process_compound_admission(
         outgoing_messages.push(outgoing);
     }
 
-    let frame = match wire.transform_outgoing_compound(outgoing_messages).await {
-        Ok(frame) => frame,
-        Err(_) => {
-            for (key, _, _, _) in &admitted {
-                authority
-                    .state
-                    .reduce(OwnerEvent::PrepareFailed { key: *key });
-            }
-            let _ = command
-                .acknowledge
-                .send(Err(RuntimeError::Wire("prepare-compound")));
-            return None;
-        }
-    };
-
     let keys = admitted
         .iter()
         .map(|(key, _, _, _)| *key)
@@ -2064,7 +2095,7 @@ async fn process_compound_admission(
     send_queue.push_back(WriteCommand {
         key: keys[0],
         members: keys,
-        frame,
+        payload: WritePayload::Compound(outgoing_messages),
         cancel_before_write: CancellationToken::new(),
         start_deadline: None,
     });
@@ -2101,7 +2132,7 @@ fn process_admission(
             send_queue.push_back(WriteCommand {
                 key,
                 members: Arc::from([key]),
-                frame: command.frame,
+                payload: WritePayload::Sealed(command.frame),
                 cancel_before_write: CancellationToken::new(),
                 start_deadline: None,
             });
@@ -2246,39 +2277,36 @@ async fn handle_control(
             false
         }
         ControlCommand::Cancel { key, now } => {
-            let cancelled_members = if let Some(position) = send_queue
+            if let Some(position) = send_queue
                 .iter()
                 .position(|command| command.members.contains(&key))
                 && let Some(command) = send_queue.remove(position)
             {
-                command.members
-            } else if let Some(cancellation) = authority
+                if let Some(command) = cancel_queued_member(command, key, now, authority) {
+                    send_queue.insert(position, command);
+                }
+                return false;
+            }
+            if let Some((frame, members)) = authority
                 .frame_members
                 .iter()
                 .find(|(_, members)| members.contains(&key))
-                .and_then(|(frame, _)| authority.frame_cancellations.get(frame))
                 && authority
                     .state
                     .request(key)
                     .is_some_and(|request| !request.wire_committed())
             {
-                cancellation.cancel();
+                // A dispatched compound must keep its siblings on the wire.
+                // Their commitment is shared, but only this member is cancelled.
+                if members.len() == 1
+                    && let Some(cancellation) = authority.frame_cancellations.get(frame)
+                {
+                    cancellation.cancel();
+                }
                 authority.deferred_cancellations.entry(key).or_insert(now);
                 return false;
-            } else {
-                Arc::from([key])
-            };
-            for member in cancelled_members.iter().copied() {
-                let effects = authority
-                    .state
-                    .reduce(OwnerEvent::Cancel { key: member, now });
-                apply_operation_effects(
-                    &effects,
-                    &mut authority.operation_pending,
-                    &mut authority.preparation_cancellations,
-                );
-                apply_owner_effects(effects, &mut authority.terminals);
             }
+            settle_request_event(authority, OwnerEvent::Cancel { key, now });
             false
         }
         ControlCommand::Close { deadline, reply } => {
@@ -2292,11 +2320,61 @@ async fn handle_control(
     }
 }
 
+fn settle_request_event(authority: &mut RequestAuthority, event: OwnerEvent) {
+    let effects = authority.state.reduce(event);
+    apply_operation_effects(
+        &effects,
+        &mut authority.operation_pending,
+        &mut authority.preparation_cancellations,
+    );
+    apply_owner_effects(effects, &mut authority.terminals);
+}
+
+fn cancel_queued_member(
+    mut command: WriteCommand,
+    key: RequestKey,
+    now: MonotonicTime,
+    authority: &mut RequestAuthority,
+) -> Option<WriteCommand> {
+    settle_request_event(authority, OwnerEvent::Cancel { key, now });
+    authority.early_responses.remove(&key);
+    let WritePayload::Compound(requests) = &mut command.payload else {
+        return None;
+    };
+    let position = command.members.iter().position(|member| *member == key)?;
+    let removed = requests.remove(position);
+    let mut remaining = command.members.to_vec();
+    remaining.remove(position);
+    // Related members can inherit session/tree state or the FileId from
+    // an earlier CREATE. They cannot run with an unrelated predecessor.
+    if !removed.message.header.flags.related_operations()
+        || matches!(
+            removed.message.header.command,
+            Command::Create | Command::TreeConnect | Command::SessionSetup
+        )
+    {
+        let dependents = requests[position..]
+            .iter()
+            .take_while(|request| request.message.header.flags.related_operations())
+            .count();
+        for member in remaining.drain(position..position + dependents) {
+            authority.early_responses.remove(&member);
+            settle_request_event(authority, OwnerEvent::PrepareFailed { key: member });
+        }
+        requests.drain(position..position + dependents);
+    }
+    let first = remaining.first().copied()?;
+    command.key = first;
+    command.members = remaining.into();
+    Some(command)
+}
+
 fn dispatch_next(
     write: &mut Option<Box<dyn SmbTransportWrite>>,
     active_write: &mut Option<ActiveWrite>,
     authority: &mut RequestAuthority,
     send_queue: &mut VecDeque<WriteCommand>,
+    wire: &Arc<WirePipeline>,
 ) {
     if active_write.is_some() {
         return;
@@ -2318,7 +2396,7 @@ fn dispatch_next(
     let transport = write
         .take()
         .expect("an idle connection driver must own its write transport");
-    *active_write = Some(write_step(transport, command));
+    *active_write = Some(write_step(transport, command, Arc::clone(wire)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2825,7 +2903,10 @@ async fn write_pump(
                 permit.send(IoEvent::WriteProgress { key, bytes });
             }
         };
-        let send = write.send_with_progress(&command.frame, &mut observe);
+        let WritePayload::Sealed(frame) = command.payload else {
+            unreachable!("test write pump accepts only prebuilt frames");
+        };
+        let send = write.send_with_progress(&frame, &mut observe);
         tokio::pin!(send);
         let result = tokio::select! {
             biased;
@@ -2983,6 +3064,7 @@ mod tests {
         began: Arc<Notify>,
         progressed: Arc<Notify>,
         release: Arc<Notify>,
+        frames: Arc<std::sync::Mutex<Vec<SendFrame>>>,
     }
 
     impl GateControl {
@@ -2991,6 +3073,7 @@ mod tests {
                 began: Arc::new(Notify::new()),
                 progressed: Arc::new(Notify::new()),
                 release: Arc::new(Notify::new()),
+                frames: Arc::default(),
             }
         }
     }
@@ -3062,7 +3145,7 @@ mod tests {
 
         fn send_with_progress<'a>(
             &'a mut self,
-            _frame: &'a SendFrame,
+            frame: &'a SendFrame,
             progress: &'a mut (dyn FnMut(usize) + Send),
         ) -> BoxFuture<'a, smb_transport::error::Result<()>> {
             async move {
@@ -3072,6 +3155,7 @@ mod tests {
                     self.control.progressed.notify_one();
                 }
                 self.control.release.notified().await;
+                self.control.frames.lock().unwrap().push(frame.clone());
                 Ok(())
             }
             .boxed()
@@ -3973,7 +4057,7 @@ mod tests {
             .send(WriteCommand {
                 key,
                 members: Arc::from([key]),
-                frame: frame(),
+                payload: WritePayload::Sealed(frame()),
                 cancel_before_write: cancellation,
                 start_deadline: None,
             })
@@ -3996,10 +4080,11 @@ mod tests {
             WriteCommand {
                 key,
                 members: Arc::from([key]),
-                frame: frame(),
+                payload: WritePayload::Sealed(frame()),
                 cancel_before_write: CancellationToken::new(),
                 start_deadline: Some(Instant::now()),
             },
+            Arc::new(WirePipeline::default()),
         );
 
         let step = active.future.await.unwrap();
@@ -4025,7 +4110,7 @@ mod tests {
                 .send(WriteCommand {
                     key,
                     members: Arc::from([key]),
-                    frame: frame(),
+                    payload: WritePayload::Sealed(frame()),
                     cancel_before_write: CancellationToken::new(),
                     start_deadline: None,
                 })
@@ -4150,7 +4235,7 @@ mod tests {
             .send(WriteCommand {
                 key,
                 members: Arc::from([key]),
-                frame: frame(),
+                payload: WritePayload::Sealed(frame()),
                 cancel_before_write: cancellation.clone(),
                 start_deadline: None,
             })
@@ -4185,7 +4270,7 @@ mod tests {
             .send(WriteCommand {
                 key,
                 members: Arc::from([key]),
-                frame: frame(),
+                payload: WritePayload::Sealed(frame()),
                 cancel_before_write: cancellation.clone(),
                 start_deadline: None,
             })
@@ -4976,6 +5061,58 @@ mod tests {
                 received: 458_752,
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_compound_member_keeps_its_independent_siblings() {
+        let (script, server) = ScriptedTransport::new();
+        let (read, _) = script.split().unwrap();
+        let gate = GateControl::new();
+        let transport = Box::new(GatedTransport {
+            read,
+            control: gate.clone(),
+            progress_before_release: false,
+        });
+        let clock = Arc::new(ManualClock::new());
+        let (handle, mut events) = start_generation(transport, clock.clone(), config());
+        let blocker = handle.submit(frame(), 0, 1, None).await.unwrap();
+        gate.began.notified().await;
+        let siblings = handle
+            .submit_compound_detached(
+                vec![echo_operation(), echo_operation(), echo_operation()],
+                None,
+            )
+            .await
+            .unwrap();
+        let [first, middle, last] = [siblings[0].key, siblings[1].key, siblings[2].key];
+        handle.cancel(middle, clock.now()).unwrap();
+        assert!(matches!(
+            handle.await_operation(middle).await,
+            Err(RuntimeError::Terminal(TerminalOutcome::Cancelled))
+        ));
+        gate.release.notify_one();
+        wait_for_write(&mut events, blocker.key).await;
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), wait_for_write(&mut events, first))
+            .await
+            .unwrap();
+        let bytes = {
+            let frames = gate.frames.lock().unwrap();
+            frames[1].segments().concat()
+        };
+        let mut cursor = Cursor::new(&bytes);
+        let first_header = smb_msg::Header::read(&mut cursor).unwrap();
+        assert_eq!(first_header.message_id, first.message_id);
+        assert_eq!(first_header.next_command % 8, 0);
+        cursor.set_position(u64::from(first_header.next_command));
+        let last_header = smb_msg::Header::read(&mut cursor).unwrap();
+        assert_eq!(last_header.message_id, last.message_id);
+        assert_eq!(last_header.next_command, 0);
+
+        for key in [first, last] {
+            server.push_server_frame(echo_response(key.message_id));
+            assert_eq!(handle.await_operation(key).await.unwrap().key, key);
+        }
     }
 
     #[tokio::test]

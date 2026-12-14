@@ -51,6 +51,7 @@ impl DurableOpenRequest {
 
 #[derive(Default)]
 pub struct FileCreateArgs {
+    pub(crate) request_deadline: Option<crate::clock::RequestDeadline>,
     pub disposition: CreateDisposition,
     pub attributes: FileAttributes,
     pub options: CreateOptions,
@@ -270,10 +271,12 @@ impl Resource {
         msg.guard_create = true;
 
         let share = upstream.current_share_object().await?;
+        let mut options = ResponseOptions::new().with_allow_async(true);
+        options.request_deadline = create_args.request_deadline.clone();
         let mut response = upstream
             .execute_for_with_replay(
                 msg,
-                ResponseOptions::new().with_allow_async(true),
+                options,
                 share,
                 crate::runtime::ReplayPolicy::NeverReplay,
             )

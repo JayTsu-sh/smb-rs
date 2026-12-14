@@ -47,7 +47,11 @@ impl Share {
                 let resource = self
                     .inner
                     .runtime
-                    .open_metadata_resource(path.as_create_name(), options.write)
+                    .open_metadata_resource(
+                        path.as_create_name(),
+                        options.write,
+                        context.request_deadline,
+                    )
                     .await?;
                 self.record_resource_open();
                 Ok(match resource {
@@ -69,6 +73,7 @@ impl Share {
                 })
             })
         })
+        .with_initial_request_deadline()
     }
 }
 

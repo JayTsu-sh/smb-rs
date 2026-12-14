@@ -1,8 +1,10 @@
 #![cfg(feature = "extension-module")]
 
 mod admission;
+mod error;
 
 use admission::{Admission, NativeOperation};
+use error::{BindingError, NativeCleanupError, NativeError, python_error, status, teardown_error};
 use std::{
     future::Future,
     io::ErrorKind,
@@ -12,29 +14,23 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use pyo3::{
-    create_exception,
-    exceptions::{PyException, PyRuntimeError, PyValueError},
+    exceptions::PyValueError,
     prelude::*,
     types::{PyBytes, PyModule},
 };
 use smb::{
     Client, CloseOutcome, Credentials, DirectoryOpenOptions, Error, File, FileOpenOptions,
     GuestPolicy, MetadataOpenOptions, Operation, Resource, Share, SharePath, ShareTarget,
-    SigningPolicy,
-    error::{NetworkFailure, TimedOutTask},
-    protocol::Status,
+    SigningPolicy, error::TimedOutTask, protocol::Status,
 };
 use tokio::runtime::{Builder, Runtime};
-
-create_exception!(_native, NativeError, PyException);
-create_exception!(_native, NativeCleanupError, PyException);
 
 fn run<T: Send>(py: Python<'_>, future: impl Future<Output = T> + Send) -> PyResult<T> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     let runtime = RUNTIME
         .get_or_init(|| Builder::new_multi_thread().enable_all().build())
         .as_ref()
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(BindingError::Runtime)?;
     Ok(py.detach(|| runtime.block_on(future)))
 }
 
@@ -75,54 +71,6 @@ impl NativeDeadline {
     }
 }
 
-fn status(error: &Error) -> Option<u32> {
-    match error {
-        Error::UnexpectedMessageStatus(code) | Error::ReceivedErrorMessage(code, _) => Some(*code),
-        Error::TransferFailed { source, .. } => status(source),
-        _ => None,
-    }
-}
-
-fn python_error(error: Error, progress: Option<usize>, redact: bool) -> PyErr {
-    let error = match &error {
-        Error::IoError(source) => source
-            .get_ref()
-            .and_then(|source| source.downcast_ref::<Error>())
-            .unwrap_or(&error),
-        error => error,
-    };
-    let ntstatus = status(error);
-    let kind = match ntstatus {
-        Some(
-            Status::U32_OBJECT_NAME_NOT_FOUND
-            | Status::U32_OBJECT_PATH_NOT_FOUND
-            | Status::U32_BAD_NETWORK_NAME,
-        ) => "missing",
-        Some(Status::U32_OBJECT_NAME_COLLISION) => "exists",
-        Some(
-            Status::U32_ACCESS_DENIED
-            | Status::U32_WRONG_PASSWORD
-            | Status::U32_LOGON_FAILURE
-            | Status::U32_USER_ACCOUNT_LOCKED_OUT,
-        ) => "permission",
-        Some(Status::U32_FILE_IS_A_DIRECTORY) => "is_directory",
-        Some(Status::U32_IO_TIMEOUT) => "timeout",
-        _ => match error {
-            Error::NotFound(_) => "missing",
-            Error::MissingPermissions(_) => "permission",
-            Error::IoError(source) if source.kind() == ErrorKind::PermissionDenied => "permission",
-            _ if error.network_failure() == Some(NetworkFailure::TimedOut) => "timeout",
-            _ => "other",
-        },
-    };
-    let message = if redact {
-        "SMB connection or authentication failed".to_owned()
-    } else {
-        error.to_string()
-    };
-    NativeError::new_err((kind, message, ntstatus, error.outcome_unknown(), progress))
-}
-
 fn timeout_error() -> Error {
     Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, Duration::ZERO)
 }
@@ -143,7 +91,7 @@ fn confirmed(outcome: CloseOutcome) -> smb::Result<()> {
 
 fn share_path(path: &str) -> PyResult<SharePath> {
     SharePath::new(if path.is_empty() { "." } else { path })
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+        .map_err(|error| BindingError::InvalidArgument(error).into())
 }
 
 fn micros(time: SystemTime) -> Option<i64> {
@@ -182,8 +130,7 @@ impl NativeClient {
         deadline: &NativeDeadline,
     ) -> PyResult<Self> {
         let limit = deadline.check(None)?;
-        let target = ShareTarget::new(server, share)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let target = ShareTarget::new(server, share).map_err(BindingError::InvalidArgument)?;
         let credentials = Credentials::ntlm(username, password);
         let client = Client::with_policies(SigningPolicy::Required, GuestPolicy::Deny);
         let share = run(py, async {
@@ -349,18 +296,17 @@ impl NativeClient {
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let report =
-            run(py, self.client.close())?.map_err(|error| python_error(error, None, false))?;
-        if let Some(cause) = report.first_teardown_cause() {
-            return Err(NativeError::new_err((
-                "other",
-                cause.to_owned(),
-                None::<u32>,
-                false,
-                None::<usize>,
-            )));
-        }
-        Ok(())
+        let reports = run(py, async {
+            // Closing the share drains its abandoned metadata handles before
+            // the client logs off. Always finish client teardown as well.
+            let share = self.share.close().await;
+            let client = self.client.close().await;
+            Ok::<_, Error>((share?, client?))
+        })?
+        .map_err(BindingError::from)?;
+        teardown_error(&reports.0)
+            .or_else(|| teardown_error(&reports.1))
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -369,11 +315,6 @@ type StatData = (&'static str, u64, Option<i64>, Option<i64>, Option<i64>);
 enum Change {
     Rename { dst: SharePath, replace: bool },
     Unlink,
-}
-
-enum ChangeError {
-    Operation(Error),
-    Cleanup(Error),
 }
 
 impl NativeClient {
@@ -397,7 +338,7 @@ impl NativeClient {
                 )
                 .deadline(limit)
                 .await
-                .map_err(ChangeError::Operation)?;
+                .map_err(BindingError::from)?;
             let result = match &change {
                 Change::Rename { dst, replace: true } => {
                     mutation(file.rename_replace(dst), limit).await
@@ -414,23 +355,18 @@ impl NativeClient {
             let closed = mutation(file.close(), cleanup_limit)
                 .await
                 .and_then(confirmed);
-            result.map_err(ChangeError::Operation)?;
+            result.map_err(BindingError::from)?;
             match (change, closed) {
                 (_, Ok(())) => Ok(()),
-                (Change::Rename { .. }, Err(error)) => Err(ChangeError::Cleanup(error)),
-                (Change::Unlink, Err(error)) => Err(ChangeError::Operation(
+                (Change::Rename { .. }, Err(error)) => Err(BindingError::RenameCleanup(error)),
+                (Change::Unlink, Err(error)) => Err(BindingError::from(
                     error
                         .network_failure()
                         .map_or(Error::OutcomeUnknown, Error::NetworkOutcomeUnknown),
                 )),
             }
         })?
-        .map_err(|error| match error {
-            ChangeError::Operation(error) => python_error(error, None, false),
-            ChangeError::Cleanup(error) => {
-                NativeCleanupError::new_err((python_error(error, None, false).into_value(py),))
-            }
-        })
+        .map_err(PyErr::from)
     }
 }
 

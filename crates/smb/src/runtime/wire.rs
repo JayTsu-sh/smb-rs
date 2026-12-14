@@ -391,7 +391,7 @@ impl WirePipeline {
     /// protection policy, or any member with `additional_data`.
     pub async fn transform_outgoing_compound(
         &self,
-        mut msgs: Vec<CommandRequest>,
+        msgs: &mut [CommandRequest],
     ) -> crate::Result<SendFrame> {
         if msgs.is_empty() {
             return Err(crate::Error::InvalidArgument(
