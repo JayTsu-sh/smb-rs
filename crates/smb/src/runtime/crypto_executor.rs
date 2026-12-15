@@ -1,4 +1,7 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +20,8 @@ static GLOBAL_CRYPTO_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
 #[derive(Clone)]
 pub(crate) struct BoundedCryptoExecutor {
     permits: Arc<Semaphore>,
+    // The permit pool is process-wide. Join failures belong to this pipeline.
+    failed_workers: Arc<AtomicUsize>,
     #[cfg(test)]
     on_start: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -25,6 +30,7 @@ impl Default for BoundedCryptoExecutor {
     fn default() -> Self {
         Self {
             permits: Arc::clone(&GLOBAL_CRYPTO_PERMITS),
+            failed_workers: Arc::default(),
             #[cfg(test)]
             on_start: None,
         }
@@ -43,6 +49,7 @@ impl BoundedCryptoExecutor {
     pub(crate) fn new(parallelism: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(parallelism.max(1))),
+            failed_workers: Arc::default(),
             on_start: None,
         }
     }
@@ -51,6 +58,10 @@ impl BoundedCryptoExecutor {
     pub(crate) fn with_start_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.on_start = Some(Arc::new(hook));
         self
+    }
+
+    pub(crate) fn failed_workers(&self) -> usize {
+        self.failed_workers.load(Ordering::Relaxed)
     }
 
     pub(crate) fn should_offload(&self, work_bytes: usize) -> bool {
@@ -129,7 +140,10 @@ impl BoundedCryptoExecutor {
             }
         })
         .await
-        .map_err(|error| crate::Error::InvalidState(format!("crypto worker failed: {error}")))?
+        .inspect_err(|error| {
+            self.failed_workers.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(?error, "SMB preparation worker failed to join");
+        })?
     }
 }
 
@@ -149,6 +163,7 @@ mod tests {
         let second = BoundedCryptoExecutor::default();
 
         assert!(Arc::ptr_eq(&first.permits, &second.permits));
+        assert!(!Arc::ptr_eq(&first.failed_workers, &second.failed_workers));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

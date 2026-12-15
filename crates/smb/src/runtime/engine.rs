@@ -147,6 +147,7 @@ pub(crate) struct CloseReport {
     pub(crate) unresolved_requests: usize,
     pub(crate) joined_tasks: usize,
     pub(crate) failed_tasks: usize,
+    pub(crate) failed_preparations: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -486,6 +487,7 @@ impl RuntimeHandle {
                         unresolved_requests: 0,
                         joined_tasks: 0,
                         failed_tasks: 1,
+                        failed_preparations: 0,
                     },
                 };
             }
@@ -1023,6 +1025,7 @@ async fn owner_task(
                 unresolved_requests: 0,
                 joined_tasks: 0,
                 failed_tasks: 0,
+                failed_preparations: 0,
             },
         };
     };
@@ -1726,11 +1729,15 @@ async fn owner_task(
     };
     let ((write_joined, write_failed, write_timed_out), preparation_timed_out) =
         tokio::join!(finish_writer, finish_preparations);
+    // Read this after both joins. The executor also accounts for results
+    // already buffered in either ordered completion queue.
+    let failed_preparations = wire.failed_preparation_workers();
     let report = CloseReport {
         timed_out: write_timed_out || preparation_timed_out,
         unresolved_requests: authority.state.unresolved_callers(),
         joined_tasks: usize::from(!read_panicked) + write_joined,
-        failed_tasks: usize::from(read_panicked) + write_failed,
+        failed_tasks: usize::from(read_panicked) + write_failed + failed_preparations,
+        failed_preparations,
     };
     let cause = if close_request.is_some() {
         GenerationExitCause::ExplicitClose
@@ -5405,6 +5412,17 @@ mod tests {
     #[cfg(feature = "sign_cmac_rustcrypto")]
     #[tokio::test]
     async fn close_joins_started_single_write_preparation() {
+        close_while_preparing_single_write(false).await;
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn close_reports_single_write_preparation_panic() {
+        close_while_preparing_single_write(true).await;
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    async fn close_while_preparing_single_write(worker_panics: bool) {
         let clock = Arc::new(ManualClock::new());
         let started = Arc::new(Notify::new());
         let (release, released) = std::sync::mpsc::channel();
@@ -5413,7 +5431,9 @@ mod tests {
             let released = std::sync::Mutex::new(released);
             move || {
                 started.notify_one();
-                let _ = released.lock().unwrap().recv();
+                if released.lock().unwrap().recv().is_ok() && worker_panics {
+                    panic!("test signing worker panicked during shutdown");
+                }
             }
         });
         let wire = Arc::new(WirePipeline::with_test_signer(executor, 5).await);
@@ -5458,13 +5478,25 @@ mod tests {
         assert!(!prematurely_closed, "close detached the signing job");
         let report = closing.await.unwrap();
         assert!(report.timed_out);
-        assert_eq!(report.failed_tasks, 0);
+        assert_eq!(report.failed_tasks, usize::from(worker_panics));
+        assert_eq!(report.failed_preparations, usize::from(worker_panics));
         assert!(server.captured_client_frames().is_empty());
     }
 
     #[cfg(feature = "sign_cmac_rustcrypto")]
     #[tokio::test]
     async fn close_deadline_joins_started_compound_crypto() {
+        close_while_preparing_compound(false).await;
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn close_counts_compound_preparation_panic_after_cancellation() {
+        close_while_preparing_compound(true).await;
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    async fn close_while_preparing_compound(worker_panics: bool) {
         let clock = ManualClock::new();
         let cancellation = CancellationToken::new();
         let started = Arc::new(Notify::new());
@@ -5474,7 +5506,9 @@ mod tests {
             let released = std::sync::Mutex::new(released);
             move || {
                 started.notify_one();
-                released.lock().unwrap().recv().unwrap();
+                if released.lock().unwrap().recv().is_ok() && worker_panics {
+                    panic!("test compound signing worker panicked during shutdown");
+                }
             }
         });
         let session_id = 5;
@@ -5510,7 +5544,7 @@ mod tests {
                 cancel_before_write: cancellation.clone(),
                 start_deadline: None,
             },
-            wire,
+            wire.clone(),
         );
         tokio::select! {
             _ = started.notified() => {}
@@ -5524,6 +5558,10 @@ mod tests {
         release.send(()).unwrap();
         assert!(still_joining);
         assert_eq!(close.await, (1, 0, true));
+        assert_eq!(
+            wire.failed_preparation_workers(),
+            usize::from(worker_panics)
+        );
         assert!(gate.frames.lock().unwrap().is_empty());
     }
 

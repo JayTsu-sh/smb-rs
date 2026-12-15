@@ -105,6 +105,9 @@ pub enum Error {
     #[error("The request runtime terminated")]
     RuntimeTerminated,
 
+    #[error("SMB connection closed with {count} failed preparation worker(s)")]
+    ClosePreparationFailed { count: usize },
+
     #[error("Session recovery wait queue is full")]
     SessionRecoveryQueueFull,
 

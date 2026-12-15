@@ -105,6 +105,10 @@ impl WirePipeline {
         wire
     }
 
+    pub(crate) fn failed_preparation_workers(&self) -> usize {
+        self.crypto_executor.failed_workers()
+    }
+
     pub(crate) fn should_prepare_concurrently(&self, request: &CommandRequest) -> bool {
         let signed = matches!(
             request.security,
@@ -930,6 +934,9 @@ impl WirePipeline {
                 )
                 .await
             {
+                if matches!(e, crate::Error::JoinError(_) | crate::Error::Cancelled(_)) {
+                    return Err(e);
+                }
                 tracing::error!("Failed to verify compound member message: {e:?}");
                 return Err(crate::Error::TranformFailed(TransformError {
                     outgoing: false,
@@ -1275,6 +1282,39 @@ mod wire_builder_tests {
             wire.cmac_batcher.observed_batch_sizes(),
             [crate::crypto::PORTABLE_CMAC_LANES]
         );
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn inbound_worker_panic_preserves_join_error() {
+        let executor = BoundedCryptoExecutor::new(1)
+            .with_start_hook(|| panic!("test verification worker panicked"));
+        let session_id = 19;
+        let wire = WirePipeline::with_test_signer(executor, session_id).await;
+        let mut response = PlainResponse::new(ResponseContent::Logoff(LogoffResponse {}));
+        response.header.session_id = session_id;
+        response.header.message_id = 1;
+        response.header.flags.set_server_to_redir(true);
+        response.header.flags.set_signed(true);
+
+        let mut raw = vec![0; 64 * 1024];
+        response
+            .write_le(&mut Cursor::new(raw.as_mut_slice()))
+            .unwrap();
+        let mut signer = MessageSigner::new(
+            crate::crypto::make_signing_algo(SigningAlgorithmId::AesCmac, &[1; 16]).unwrap(),
+        );
+        response.header.signature = signer
+            .signature_for_segments(&mut response.header.clone(), [raw.as_slice()])
+            .unwrap();
+        response
+            .header
+            .write_le(&mut Cursor::new(&mut raw[..Header::STRUCT_SIZE]))
+            .unwrap();
+
+        let result = wire.transform_incoming_all(Bytes::from(raw)).await;
+        assert!(matches!(result, Err(crate::Error::JoinError(error)) if error.is_panic()));
+        assert_eq!(wire.failed_preparation_workers(), 1);
     }
 
     #[tokio::test]

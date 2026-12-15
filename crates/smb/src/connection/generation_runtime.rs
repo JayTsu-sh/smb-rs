@@ -100,14 +100,23 @@ impl GenerationRuntime {
     }
 
     pub(crate) async fn stop(&self) -> Result<()> {
-        match self
+        let report = match self
             .runtime
             .close(self.clock.now().saturating_add(self.timeout))
             .await
         {
-            Ok(_) | Err(RuntimeError::Closed | RuntimeError::OwnerTerminated) => Ok(()),
-            Err(error) => Err(self.map_runtime_error(error)),
+            Ok(report) => report,
+            Err(RuntimeError::Closed | RuntimeError::OwnerTerminated) => {
+                self.runtime.exited().await.report
+            }
+            Err(error) => return Err(self.map_runtime_error(error)),
+        };
+        if report.failed_preparations > 0 {
+            return Err(Error::ClosePreparationFailed {
+                count: report.failed_preparations,
+            });
         }
+        Ok(())
     }
 
     pub(crate) async fn send_for(
