@@ -214,17 +214,24 @@ impl File {
     /// Sends a flush request to the server to flush the file.
     #[tracing::instrument(level = "debug", skip_all, fields(name = %self.handle.name()))]
     pub async fn flush(&self) -> std::io::Result<()> {
-        let _response = self
-            .handle
-            .execute_content(
-                FlushRequest {
-                    file_id: self.handle.file_id().await.map_err(std::io::Error::other)?,
-                }
-                .into(),
-                ResponseOptions::new().with_allow_async(true),
-            )
+        self.flush_with_deadline(None)
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(std::io::Error::other)
+    }
+
+    pub(crate) async fn flush_with_deadline(
+        &self,
+        deadline: Option<RequestDeadline>,
+    ) -> crate::Result<()> {
+        let file_id = within_request_deadline(deadline.as_ref(), self.handle.file_id()).await?;
+        let mut options = ResponseOptions::new().with_allow_async(true);
+        options.request_deadline = deadline;
+        self.handle
+            .execute_content(FlushRequest { file_id }.into(), options)
+            .await?
+            .message
+            .content
+            .to_flush()?;
 
         tracing::debug!("Flushed {}.", self.handle.name());
         Ok(())

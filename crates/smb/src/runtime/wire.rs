@@ -809,14 +809,29 @@ impl WirePipeline {
     /// non-compound case). Member order matches the on-wire order, which the
     /// server is required to preserve relative to the request chain (MS-SMB2
     /// 3.3.5.2.7).
+    #[cfg(test)]
     pub async fn transform_incoming_all(&self, data: Bytes) -> crate::Result<Vec<CommandResponse>> {
+        self.transform_incoming_with_cancellation(data, None).await
+    }
+
+    pub(crate) async fn transform_incoming_with_cancellation(
+        &self,
+        data: Bytes,
+        cancellation: Option<CancellationToken>,
+    ) -> crate::Result<Vec<CommandResponse>> {
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(crate::Error::Cancelled("incoming preparation"));
+        }
         let (message, data) = Response::decode_frame(data)?.into_parts();
         let mut form = MessageForm::default();
+        let mut encrypted_session_id = None;
 
         // 1. Decrypt (whole chain)
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
-            form.encrypted = true;
             let decryptor =
                 self.get_decryptor(session_id)
                     .await?
@@ -828,6 +843,8 @@ impl WirePipeline {
                         msg_id: None,
                     }))?;
             let (msg, vec) = decryptor.decrypt_message(encrypted_message)?;
+            form.encrypted = true;
+            encrypted_session_id = Some(session_id);
             (msg, Bytes::from(vec))
         } else {
             (message, data)
@@ -872,6 +889,17 @@ impl WirePipeline {
         let mut current = plain;
         let mut remaining = raw;
         loop {
+            if cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(crate::Error::Cancelled("incoming preparation"));
+            }
+            if encrypted_session_id.is_some_and(|id| id != current.header.session_id) {
+                return Err(crate::Error::InvalidMessage(
+                    "SMB response session differs from the authenticated transform session".into(),
+                ));
+            }
             let next_offset = current.header.next_command as usize;
             // The slice belonging to *this* member is `remaining[..next_offset]`
             // when there's another command after it, else the whole rest of
@@ -894,7 +922,12 @@ impl WirePipeline {
                 *hash = hash.clone().next(&this_slice)?;
             }
             if let Err(e) = self
-                .verify_plain_incoming(&mut current, this_slice.clone(), &mut member_form)
+                .verify_plain_incoming(
+                    &mut current,
+                    this_slice.clone(),
+                    &mut member_form,
+                    cancellation.clone(),
+                )
                 .await
             {
                 tracing::error!("Failed to verify compound member message: {e:?}");
@@ -939,6 +972,7 @@ impl WirePipeline {
         message: &mut PlainResponse,
         raw: Bytes,
         form: &mut MessageForm,
+        cancellation: Option<CancellationToken>,
     ) -> crate::Result<()> {
         // A server cannot sign a session-invalidated response with a key it has
         // already discarded. Treat these two statuses only as unauthenticated
@@ -1006,7 +1040,7 @@ impl WirePipeline {
             }
         } else {
             self.crypto_executor
-                .execute(verification_bytes, move || {
+                .execute_with_cancellation(verification_bytes, cancellation, move || {
                     signer.verify_signature(&mut header, &raw)
                 })
                 .await??;
@@ -1227,7 +1261,7 @@ mod wire_builder_tests {
                         .write_le(&mut Cursor::new(&mut raw[..Header::STRUCT_SIZE]))
                         .unwrap();
                     let mut form = MessageForm::default();
-                    wire.verify_plain_incoming(&mut response, Bytes::from(raw), &mut form)
+                    wire.verify_plain_incoming(&mut response, Bytes::from(raw), &mut form, None)
                         .await
                         .unwrap();
                     assert!(form.signed);
@@ -1254,7 +1288,7 @@ mod wire_builder_tests {
         let mut form = MessageForm::default();
 
         WirePipeline::default()
-            .verify_plain_incoming(&mut response, Bytes::from_static(&[0; 64]), &mut form)
+            .verify_plain_incoming(&mut response, Bytes::from_static(&[0; 64]), &mut form, None)
             .await
             .unwrap();
 

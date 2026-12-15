@@ -138,3 +138,54 @@ impl Directory {
         })
     }
 }
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::{
+        SigningPolicy,
+        domain::{Credentials, DomainClient},
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "requires the signed Samba fixture from python/tests/run-samba.sh"]
+    async fn parked_metadata_open_does_not_block_share_close() {
+        let address = std::env::var("SMB_TEST_LOW_CREDITS_ADDRESS").unwrap();
+        let user = std::env::var("SMB_TEST_USERNAME").unwrap();
+        let password = std::env::var("SMB_TEST_PASSWORD").unwrap();
+        let client = DomainClient::with_signing_policy(SigningPolicy::Required);
+        let session = client
+            .authenticate(&address, Credentials::ntlm(user, password))
+            .await
+            .unwrap();
+        let share = session.connect_share("files").await.unwrap();
+        let sibling = session.connect_share("encrypted").await.unwrap();
+        let mut open = Box::pin(
+            share
+                .open_metadata(
+                    &SharePath::new("test-directory").unwrap(),
+                    MetadataOpenOptions::default(),
+                )
+                .timeout(Duration::from_millis(200)),
+        );
+        assert!(futures_util::poll!(&mut open).is_pending());
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let report = tokio::time::timeout(Duration::from_secs(1), share.close()).await;
+        drop(open);
+        assert!(report.unwrap().unwrap().first_teardown_cause().is_none());
+        let resource = sibling
+            .open_metadata(
+                &SharePath::new("test-directory").unwrap(),
+                MetadataOpenOptions::default(),
+            )
+            .await
+            .unwrap();
+        let Resource::Directory(directory) = resource else {
+            panic!("expected directory")
+        };
+        directory.close().await.unwrap();
+        sibling.close().await.unwrap();
+        client.close().await;
+    }
+}

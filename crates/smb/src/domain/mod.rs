@@ -1183,9 +1183,10 @@ impl File {
         Operation::new(move |context| {
             Box::pin(async move {
                 context.remaining()?;
-                self.inner.flush().await
+                self.inner.flush(context.request_deadline).await
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn persistent_granted(&self) -> bool {

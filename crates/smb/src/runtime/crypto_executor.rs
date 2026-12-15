@@ -57,6 +57,7 @@ impl BoundedCryptoExecutor {
         work_bytes >= MINIMUM_OFFLOAD_BYTES
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute<F, T>(&self, work_bytes: usize, job: F) -> crate::Result<T>
     where
         F: FnOnce() -> T + Send + 'static,

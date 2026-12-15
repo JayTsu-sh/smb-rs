@@ -630,6 +630,98 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         owned.remove(observer)
 
+    @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
+    async def test_expired_flush_waiting_for_credits_never_reaches_the_wire(self):
+        path = unique_path()
+        owned = OwnedPaths()
+        traffic = []
+        with (
+            ThreadPoolExecutor(max_workers=9) as executor,
+            patch.object(client_module, "_EXECUTOR", executor),
+            connect(LOW_CREDITS_URL) as observer,
+        ):
+            try:
+                with owned.opened(path, observer.open_file(path, "x")):
+                    pass
+                async with delay_reply(
+                    LOW_CREDITS_URL, command=5, hold=2, traffic=traffic
+                ) as (url, _, held, release):
+                    client = await AsyncClient.connect(
+                        url,
+                        username=USERNAME,
+                        password=PASSWORD,
+                        operation_timeout=0.55,
+                    )
+                    opens = []
+                    try:
+                        writable = await client.open_file(path, "r+")
+
+                        async def open_readonly():
+                            async with await client.open_file(path, "r"):
+                                pass
+
+                        async def wait_for_credits_to_be_spent():
+                            while sum(1 for _ in smb_frames(traffic, "request", 5)) < 9:
+                                await asyncio.sleep(0.005)
+
+                        opens = [asyncio.create_task(open_readonly()) for _ in range(8)]
+                        await asyncio.wait_for(held.wait(), 3)
+                        await asyncio.wait_for(wait_for_credits_to_be_spent(), 3)
+                        with self.assertRaises(TimeoutError) as expired:
+                            await writable.flush()
+                        self.assertEqual(
+                            sum(1 for _ in smb_frames(traffic, "request", 7)), 0
+                        )
+                        release.set()
+                        await asyncio.gather(*opens, return_exceptions=True)
+                        await client.listdir()
+                        self.assertEqual(
+                            sum(1 for _ in smb_frames(traffic, "request", 7)), 0
+                        )
+                        self.assertFalse(expired.exception.outcome_unknown)
+                        await writable.flush()
+                        self.assertEqual(
+                            sum(1 for _ in smb_frames(traffic, "request", 7)), 1
+                        )
+                    finally:
+                        release.set()
+                        await asyncio.gather(*opens, return_exceptions=True)
+                        try:
+                            await client.close()
+                        except SmbCloseError:
+                            pass
+            finally:
+                owned.remove(observer)
+
+    async def test_sent_flush_with_delayed_response_is_uncertain(self):
+        path = unique_path()
+        owned = OwnedPaths()
+        with connect() as observer:
+            try:
+                with owned.opened(path, observer.open_file(path, "x")):
+                    pass
+                async with delay_reply(URL, command=7, hold=1) as (
+                    url,
+                    _,
+                    held,
+                    release,
+                ):
+                    client = await AsyncClient.connect(
+                        url, username=USERNAME, password=PASSWORD, operation_timeout=0.4
+                    )
+                    try:
+                        writable = await client.open_file(path, "r+")
+                        with self.assertRaises(TimeoutError) as expired:
+                            await writable.flush()
+                        self.assertTrue(held.is_set())
+                        self.assertTrue(expired.exception.outcome_unknown)
+                    finally:
+                        release.set()
+                        with self.assertRaises(SmbCloseError):
+                            await client.close()
+            finally:
+                owned.remove(observer)
+
     async def test_sent_unlink_with_delayed_set_info_response_is_uncertain(self):
         path = unique_path()
         owned = OwnedPaths()

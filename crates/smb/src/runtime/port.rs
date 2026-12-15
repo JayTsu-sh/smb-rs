@@ -19,7 +19,7 @@ use smb_fscc::{
 };
 use smb_msg::{AdditionalInfo, CreateOptions, NotifyFilter, SrvEnumerateSnapshotsRequest, Status};
 use sspi::{AuthIdentity, Secret, Username};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
@@ -208,13 +208,13 @@ pub(crate) enum RuntimeResource {
 struct ResourceGuard {
     resource: Option<ProtocolResource>,
     cleanup: CreateCleanup,
-    release: Option<mpsc::OwnedPermit<ResourceRelease>>,
+    release: Option<ReleaseReservation>,
 }
 
 impl ResourceGuard {
     fn new(
         (resource, cleanup): (ProtocolResource, CreateCleanup),
-        release: mpsc::OwnedPermit<ResourceRelease>,
+        release: ReleaseReservation,
     ) -> Self {
         Self {
             resource: Some(resource),
@@ -231,6 +231,13 @@ impl ResourceGuard {
     }
 
     fn into_resource(mut self) -> crate::Result<ProtocolResource> {
+        if self
+            .release
+            .as_ref()
+            .is_some_and(|release| release.slot.semaphore().is_closed())
+        {
+            return Err(Error::ConnectionClosed);
+        }
         self.cleanup.disarm();
         self.release.take();
         self.resource
@@ -238,35 +245,57 @@ impl ResourceGuard {
             .ok_or_else(|| Error::InvalidState("guarded resource was already closed".to_string()))
     }
 
-    fn release(&mut self, reply: Option<oneshot::Sender<crate::Result<()>>>) {
-        if let Some(permit) = self.release.take() {
-            permit.send(ResourceRelease {
-                cleanup: std::mem::take(&mut self.cleanup),
-                reply,
-            });
-        }
-    }
-
     async fn close(mut self) -> crate::Result<()> {
+        let Some(release) = self.release.take() else {
+            return Ok(());
+        };
         let (reply, result) = oneshot::channel();
-        self.release(Some(reply));
-        result.await.map_err(|_| Error::RuntimeTerminated)?
+        match release.submit(std::mem::take(&mut self.cleanup), Some(reply)) {
+            Ok(()) => result.await.map_err(|_| Error::RuntimeTerminated)?,
+            Err(cleanup) => cleanup.release().await,
+        }
     }
 }
 
 impl Drop for ResourceGuard {
     fn drop(&mut self) {
-        self.release(None);
+        if let Some(release) = self.release.take() {
+            // If the share is closing, the armed ticket falls back to its original generation.
+            let _ = release.submit(std::mem::take(&mut self.cleanup), None);
+        }
+    }
+}
+
+struct ReleaseReservation {
+    sender: mpsc::UnboundedSender<ResourceRelease>,
+    slot: OwnedSemaphorePermit,
+}
+
+impl ReleaseReservation {
+    fn submit(
+        self,
+        cleanup: CreateCleanup,
+        reply: Option<oneshot::Sender<crate::Result<()>>>,
+    ) -> Result<(), CreateCleanup> {
+        self.sender
+            .send(ResourceRelease {
+                cleanup,
+                reply,
+                slot: self.slot,
+            })
+            .map_err(|error| error.0.cleanup)
     }
 }
 
 struct ResourceRelease {
     cleanup: CreateCleanup,
     reply: Option<oneshot::Sender<crate::Result<()>>>,
+    slot: OwnedSemaphorePermit,
 }
 
 struct ResourceCleanup {
-    releases: mpsc::Sender<ResourceRelease>,
+    releases: mpsc::UnboundedSender<ResourceRelease>,
+    slots: Arc<Semaphore>,
     closing: CancellationToken,
     worker: TaskTracker,
 }
@@ -275,7 +304,9 @@ impl ResourceCleanup {
     fn new() -> Self {
         const RELEASE_CAPACITY: usize = 64;
         const CONCURRENT_RELEASES: usize = 8;
-        let (releases, receiver) = mpsc::channel(RELEASE_CAPACITY);
+        // Each queued command owns a slot. A reservation alone never keeps the receiver open.
+        let (releases, receiver) = mpsc::unbounded_channel();
+        let slots = Arc::new(Semaphore::new(RELEASE_CAPACITY));
         let closing = CancellationToken::new();
         let worker = TaskTracker::new();
         let _worker = worker.spawn({
@@ -296,11 +327,17 @@ impl ResourceCleanup {
                     }
                 })
                 .for_each_concurrent(CONCURRENT_RELEASES, |release: ResourceRelease| async move {
-                    let result = release.cleanup.release().await;
+                    let ResourceRelease {
+                        cleanup,
+                        reply,
+                        slot,
+                    } = release;
+                    drop(slot);
+                    let result = cleanup.release().await;
                     if let Err(error) = &result {
                         tracing::warn!(?error, "resource cleanup failed");
                     }
-                    if let Some(reply) = release.reply {
+                    if let Some(reply) = reply {
                         let _ = reply.send(result);
                     }
                 })
@@ -309,24 +346,27 @@ impl ResourceCleanup {
         });
         Self {
             releases,
+            slots,
             closing,
             worker,
         }
     }
 
-    async fn reserve(&self) -> crate::Result<mpsc::OwnedPermit<ResourceRelease>> {
-        // Reserve before CREATE so that dropping an opened handle needs only
-        // a nonblocking command, including when share close has begun.
-        tokio::select! {
-            biased;
-            _ = self.closing.cancelled() => Err(Error::ConnectionClosed),
-            permit = self.releases.clone().reserve_owned() => {
-                permit.map_err(|_| Error::ConnectionClosed)
-            }
-        }
+    async fn reserve(&self) -> crate::Result<ReleaseReservation> {
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::ConnectionClosed)?;
+        Ok(ReleaseReservation {
+            sender: self.releases.clone(),
+            slot,
+        })
     }
 
     async fn close_and_wait(&self) {
+        self.slots.close();
         self.closing.cancel();
         self.worker.close();
         self.worker.wait().await;
@@ -932,8 +972,12 @@ impl RuntimeFile {
         metadata::set_metadata(&self.inner, created, accessed, written).await
     }
 
-    pub(crate) async fn flush(&self) -> crate::Result<()> {
-        self.inner.flush().await.map_err(Error::IoError)
+    pub(crate) async fn flush(&self, deadline: Option<RequestDeadline>) -> crate::Result<()> {
+        if deadline.is_some() {
+            self.inner.flush_with_deadline(deadline).await
+        } else {
+            self.inner.flush().await.map_err(Error::IoError)
+        }
     }
 
     pub(crate) fn persistent_granted(&self) -> bool {
@@ -1395,5 +1439,44 @@ mod tests {
                 .connection
                 .smb2_only_negotiate
         );
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cleanup_shutdown_does_not_wait_for_unsubmitted_reservation() {
+        let cleanup = ResourceCleanup::new();
+        let parked = cleanup.reserve().await.unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_millis(100), cleanup.close_and_wait()).await;
+        drop(parked);
+        assert!(
+            result.is_ok(),
+            "a parked reservation blocked cleanup shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_shutdown_drains_releases_already_submitted() {
+        let cleanup = ResourceCleanup::new();
+        let parked = cleanup.reserve().await.unwrap();
+        let submitted = cleanup.reserve().await.unwrap();
+        let mut ticket = CreateCleanup::default();
+        let (started, worker_started) = oneshot::channel();
+        ticket.arm(move |_, reply| started.send(reply.unwrap()).unwrap());
+        submitted.submit(ticket, None).unwrap();
+
+        let reply = worker_started.await.unwrap();
+        let mut shutdown = std::pin::pin!(cleanup.close_and_wait());
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        reply.send(Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .unwrap();
+        drop(parked);
     }
 }

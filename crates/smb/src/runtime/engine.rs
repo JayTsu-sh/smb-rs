@@ -10,7 +10,7 @@ use super::state::{
 };
 use super::wire::WirePipeline;
 use crate::clock::{Clock, MonotonicTime};
-use crate::command::{CommandRequest, CreateObjectSlot};
+use crate::command::{CommandRequest, CommandResponse, CreateObjectSlot, Protection};
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::error::NetworkFailure;
@@ -508,6 +508,15 @@ pub(crate) fn start_generation(
     clock: Arc<dyn Clock>,
     config: RuntimeConfig,
 ) -> (RuntimeHandle, RuntimeEvents) {
+    start_generation_with_wire(transport, clock, config, Arc::new(WirePipeline::default()))
+}
+
+fn start_generation_with_wire(
+    transport: Box<dyn SmbTransport>,
+    clock: Arc<dyn Clock>,
+    config: RuntimeConfig,
+    wire: Arc<WirePipeline>,
+) -> (RuntimeHandle, RuntimeEvents) {
     let (admission_tx, admission_rx) = mpsc::channel(config.admission_capacity.max(1));
     let (operation_tx, operation_rx) = mpsc::channel(config.admission_capacity.max(1));
     let (compound_tx, compound_rx) = mpsc::channel(config.admission_capacity.max(1));
@@ -538,6 +547,7 @@ pub(crate) fn start_generation(
             control_rx,
             event_tx,
             shutdown_reason,
+            wire,
         )
         .await;
         let _ = exit_tx.send(Some(exit));
@@ -576,12 +586,55 @@ struct OperationPending {
     response: ResponsePolicy,
     io_length: Option<u32>,
     create_close: Option<(CommandRequest, ObjectToken)>,
+    response_identity: Option<ResponseIdentity>,
+    disconnect_tree: Option<ObjectToken>,
     replay: ReplayPolicy,
     request_raw: Option<bytes::Bytes>,
     terminal: Option<oneshot::Sender<Result<OperationResult, RuntimeError>>>,
     buffered: Option<Result<OperationResult, RuntimeError>>,
     draining: bool,
     caller_completed: bool,
+}
+
+struct ResponseIdentity {
+    session_id: u64,
+    tree_id: Option<u32>,
+    require_encryption: bool,
+    require_protection: bool,
+}
+
+impl ResponseIdentity {
+    fn for_request(request: &CommandRequest) -> Self {
+        Self {
+            session_id: request.message.header.session_id,
+            tree_id: request.message.header.tree_id,
+            require_encryption: matches!(request.security, Some(Protection::Encrypt)),
+            require_protection: !matches!(request.security, Some(Protection::None)),
+        }
+    }
+
+    fn matches(
+        &self,
+        response: &CommandResponse,
+        key: RequestKey,
+        state: &GenerationState,
+    ) -> bool {
+        let header = &response.message.header;
+        let matches_tree = if header.flags.async_command() {
+            header
+                .async_id
+                .and_then(|id| state.request_for_async_id(id))
+                == Some(key)
+        } else {
+            header.tree_id == self.tree_id && self.tree_id.is_some()
+        };
+        header.flags.server_to_redir()
+            && header.session_id != 0
+            && header.session_id == self.session_id
+            && matches_tree
+            && (!self.require_encryption || response.form.encrypted)
+            && (!self.require_protection || response.form.signed_or_encrypted())
+    }
 }
 
 struct OrphanClose {
@@ -955,8 +1008,8 @@ async fn owner_task(
     mut control_rx: mpsc::Receiver<ControlCommand>,
     event_tx: mpsc::Sender<RuntimeEvent>,
     shutdown_reason: Arc<OnceLock<RuntimeError>>,
+    wire: Arc<WirePipeline>,
 ) -> GenerationExit {
-    let wire = Arc::new(WirePipeline::default());
     let Ok((read, write)) = transport.split() else {
         let _ = shutdown_reason.set(RuntimeError::Transport("split"));
         fail_waiting_admissions(&mut admission_rx, RuntimeError::Transport("split")).await;
@@ -1013,6 +1066,7 @@ async fn owner_task(
     let mut preparations = FuturesUnordered::<BoxFuture<'static, PreparedOperation>>::new();
     let mut preparation_order = OrderedCompletionQueue::default();
     let mut inbound_preparations = FuturesUnordered::<BoxFuture<'static, PreparedInbound>>::new();
+    let inbound_cancellation = CancellationToken::new();
     let mut inbound_order = OrderedCompletionQueue::default();
     let mut next_inbound_sequence = 0_u64;
     let mut waiting_operations = VecDeque::<OperationAdmission>::new();
@@ -1103,6 +1157,7 @@ async fn owner_task(
                 config.emit_events,
                 config.decode_unsolicited,
                 &mut fatal,
+                &inbound_cancellation,
                 &mut inbound_preparations,
                 &mut inbound_order,
                 &mut next_inbound_sequence,
@@ -1544,17 +1599,21 @@ async fn owner_task(
                         acknowledged.await.map_err(|_| RuntimeError::OwnerTerminated)??;
                         let response = completion.await.map_err(|_| RuntimeError::OwnerTerminated)??;
                         match response.response.message.header.status() {
-                            Ok(Status::Success | Status::FileClosed) => Ok(()),
+                            Ok(Status::Success | Status::FileClosed | Status::NetworkNameDeleted) => Ok(()),
                             _ => Err(RuntimeError::Wire("abandoned-create-close-status")),
                         }
                     }.await;
-                    if let Some(reply) = reply {
-                        if matches!(result, Err(RuntimeError::Object(_))) {
-                            // An ordinary guard is tied to its original tree.
-                            // A revoked ancestor owns the remaining cleanup.
+                    if matches!(&result, Err(RuntimeError::Object(
+                        ObjectError::ParentNotActive | ObjectError::Stale | ObjectError::ForeignGeneration
+                    ))) {
+                        // The handle belongs to the original generation. Its retired
+                        // ancestor owns reclamation, including for late Drop releases.
+                        if let Some(reply) = reply {
                             let _ = reply.send(Err(crate::Error::StaleObject));
-                            return Ok(());
                         }
+                        return Ok(());
+                    }
+                    if let Some(reply) = reply {
                         let _ = reply.send(result.as_ref().map(|_| ()).map_err(|_| crate::Error::OutcomeUnknown));
                     }
                     result
@@ -1595,6 +1654,8 @@ async fn owner_task(
     admission_rx.close();
     operation_rx.close();
     compound_rx.close();
+    drop(read);
+    inbound_cancellation.cancel();
     for (_, cancellation) in authority.preparation_cancellations.drain() {
         cancellation.cancel();
     }
@@ -1644,13 +1705,29 @@ async fn owner_task(
     let close_deadline = close_request
         .as_ref()
         .map(|request: &CloseRequest| request.deadline);
-    let (write_joined, write_failed, timed_out) = if write_panicked {
-        (0, 1, false)
-    } else {
-        finish_active_write(active_write.take(), clock.as_ref(), close_deadline).await
+    let finish_writer = async {
+        if write_panicked {
+            (0, 1, false)
+        } else {
+            finish_active_write(active_write.take(), clock.as_ref(), close_deadline).await
+        }
     };
+    let finish_preparations = async {
+        if preparations.is_empty() && inbound_preparations.is_empty() {
+            return false;
+        }
+        // These futures own already-started blocking jobs. Poll to completion
+        // without publishing results or letting them prepare any more frames.
+        tokio::join!(
+            async { while preparations.next().await.is_some() {} },
+            async { while inbound_preparations.next().await.is_some() {} },
+        );
+        close_deadline.is_some_and(|deadline| clock.now() >= deadline)
+    };
+    let ((write_joined, write_failed, write_timed_out), preparation_timed_out) =
+        tokio::join!(finish_writer, finish_preparations);
     let report = CloseReport {
-        timed_out,
+        timed_out: write_timed_out || preparation_timed_out,
         unresolved_requests: authority.state.unresolved_callers(),
         joined_tasks: usize::from(!read_panicked) + write_joined,
         failed_tasks: usize::from(read_panicked) + write_failed,
@@ -1847,6 +1924,15 @@ async fn process_operation_admission(
     } else {
         None
     };
+    // Use the session and tree policy sealed on the outbound request, before
+    // a CREATE result or an internal CLOSE can affect owner state.
+    let disconnect_tree = match outgoing.message.content {
+        RequestContent::TreeDisconnect(_) => dependency,
+        _ => None,
+    };
+    let response_identity =
+        (create_close.is_some() || command.cleanup || disconnect_tree.is_some())
+            .then(|| ResponseIdentity::for_request(&outgoing));
     outgoing.cmac_batch_eligible = cmac_batch_eligible;
     outgoing.message.header.message_id = key.message_id;
     outgoing.message.header.credit_charge = plan.credit_charge;
@@ -1875,6 +1961,8 @@ async fn process_operation_admission(
                 response,
                 io_length,
                 create_close,
+                response_identity,
+                disconnect_tree,
                 replay,
                 request_raw: request_raw.clone(),
                 terminal: command.terminal,
@@ -1905,6 +1993,8 @@ async fn process_operation_admission(
             response,
             io_length,
             create_close,
+            response_identity,
+            disconnect_tree,
             replay,
             request_raw: None,
             terminal: command.terminal,
@@ -2139,6 +2229,8 @@ fn process_compound_admission(
                 response,
                 io_length,
                 create_close: None,
+                response_identity: None,
+                disconnect_tree: None,
                 replay,
                 request_raw: None,
                 terminal: None,
@@ -2477,6 +2569,7 @@ async fn process_or_enqueue_io(
     emit_events: bool,
     decode_unsolicited: bool,
     fatal: &mut Option<RuntimeError>,
+    cancellation: &CancellationToken,
     inbound_preparations: &mut FuturesUnordered<BoxFuture<'static, PreparedInbound>>,
     inbound_order: &mut OrderedCompletionQueue<u64, PreparedInbound>,
     next_inbound_sequence: &mut u64,
@@ -2493,11 +2586,13 @@ async fn process_or_enqueue_io(
     let bytes = frame.len();
     let should_decode = decode_unsolicited || !authority.operation_pending.is_empty();
     let wire = wire.clone();
+    let cancellation = cancellation.clone();
     inbound_order.reserve(sequence);
     inbound_preparations.push(
         async move {
             let result = if should_decode {
-                wire.transform_incoming_all(frame.into_bytes()).await
+                wire.transform_incoming_with_cancellation(frame.into_bytes(), Some(cancellation))
+                    .await
             } else {
                 Ok(Vec::new())
             };
@@ -2727,6 +2822,12 @@ fn process_decoded_response(
         );
         return;
     }
+    if let Some(identity) = &pending.response_identity
+        && !identity.matches(&message, key, &authority.state)
+    {
+        *fatal = Some(RuntimeError::Wire("unvalidated-resource-response"));
+        return;
+    }
     // A draining operation has no caller left to hold the server to a status contract: whatever
     // the late answer says, it only settles the tombstone. The command must still match.
     let response_is_accepted = pending.draining
@@ -2740,6 +2841,13 @@ fn process_decoded_response(
     {
         *fatal = Some(RuntimeError::Wire("operation-response-contract"));
         return;
+    }
+    if status == Some(Status::Success)
+        && let Some(tree) = pending.disconnect_tree
+    {
+        // The confirmed TREE_DISCONNECT reclaimed the handles. A parked
+        // CREATE caller can still release its ticket after this publication.
+        let _ = authority.objects.complete_close(tree);
     }
     // Keep the close obligation with the response even if publication fails
     // or a caller drops an already-delivered result before taking the handle.
@@ -3545,6 +3653,111 @@ mod tests {
         assert!(preparations.is_empty());
     }
 
+    #[test]
+    fn unvalidated_create_does_not_arm_cleanup_or_grant_credits() {
+        let config = config();
+        let (closer, mut releases) = OrphanCloses::new(1);
+        let mut authority = RequestAuthority {
+            orphan_closes: closer,
+            state: GenerationState::new(
+                config.generation,
+                config.initial_message_id,
+                config.initial_credits,
+                1,
+                config.admission_limits,
+                config.tombstone_drain_timeout,
+            ),
+            objects: ObjectRegistry::new(config.generation),
+            terminals: HashMap::new(),
+            operation_pending: HashMap::new(),
+            early_responses: HashMap::new(),
+            frame_members: HashMap::new(),
+            frame_cancellations: HashMap::new(),
+            preparation_cancellations: HashMap::new(),
+            deferred_cancellations: HashSet::new(),
+            notifications: None,
+            large_mtu: false,
+            target_credits: config.target_credits,
+        };
+        let [OwnerEffect::Admitted(plan)] = authority.state.reduce(OwnerEvent::Admit {
+            payload_bytes: 0,
+            credit_charge: 1,
+            caller_deadline: None,
+        })[..] else {
+            panic!("CREATE was not admitted")
+        };
+        let key = plan.key;
+        let session = authority
+            .objects
+            .create_child(authority.objects.connection(), ObjectKind::Session)
+            .unwrap();
+        let share = authority
+            .objects
+            .create_child(session, ObjectKind::Share)
+            .unwrap();
+        let mut close = CommandRequest::new(
+            SmbCloseRequest {
+                file_id: FileId::EMPTY,
+            }
+            .into(),
+        )
+        .with_protection(Protection::SignWithChannel);
+        close.message.header.session_id = 5;
+        close.message.header.tree_id = 3.into();
+        close.message.header.flags.set_signed(true);
+        authority.operation_pending.insert(
+            key,
+            OperationPending {
+                acknowledge: None,
+                response: create_operation().response_policy().clone(),
+                io_length: None,
+                response_identity: Some(ResponseIdentity::for_request(&close)),
+                disconnect_tree: None,
+                create_close: Some((close, share)),
+                replay: ReplayPolicy::NeverReplay,
+                request_raw: None,
+                terminal: None,
+                buffered: None,
+                draining: true,
+                caller_completed: true,
+            },
+        );
+        authority.state.reduce(OwnerEvent::Request {
+            key,
+            event: RequestProgress::Queued,
+        });
+        authority.state.reduce(OwnerEvent::Request {
+            key,
+            event: RequestProgress::WriteComplete,
+        });
+        authority.state.reduce(OwnerEvent::Cancel {
+            key,
+            now: MonotonicTime::ZERO,
+        });
+        let prior_credits = authority.state.available_credits();
+        let mut body = [0; 88];
+        body[..2].copy_from_slice(&89_u16.to_le_bytes());
+        let body = smb_msg::CreateResponse::read_le(&mut Cursor::new(body)).unwrap();
+        let mut response = smb_msg::PlainResponse::new(ResponseContent::Create(body));
+        response.header.message_id = key.message_id;
+        response.header.session_id = 5;
+        response.header.tree_id = 3.into();
+        response.header.flags.set_server_to_redir(true);
+        response.header.credit_request = 1;
+        let mut fatal = None;
+        process_decoded_response(
+            crate::command::CommandResponse::new(response, Bytes::new(), Default::default()),
+            &mut authority,
+            &mut fatal,
+        );
+        assert!(
+            releases.try_recv().is_err(),
+            "unvalidated response armed cleanup"
+        );
+        assert_eq!(authority.state.available_credits(), prior_credits);
+        assert!(fatal.is_some());
+    }
+
     #[tokio::test]
     async fn preparation_timeout_returns_before_an_earlier_preparation_finishes() {
         let config = config();
@@ -3603,6 +3816,8 @@ mod tests {
                     response: operation.response_policy().clone(),
                     io_length: None,
                     create_close: None,
+                    response_identity: None,
+                    disconnect_tree: None,
                     replay: operation.replay_policy(),
                     request_raw: None,
                     terminal,
@@ -5185,6 +5400,66 @@ mod tests {
             server.push_server_frame(echo_response(key.message_id));
             assert_eq!(handle.await_operation(key).await.unwrap().key, key);
         }
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn close_joins_started_single_write_preparation() {
+        let clock = Arc::new(ManualClock::new());
+        let started = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel();
+        let executor = BoundedCryptoExecutor::new(1).with_start_hook({
+            let started = started.clone();
+            let released = std::sync::Mutex::new(released);
+            move || {
+                started.notify_one();
+                let _ = released.lock().unwrap().recv();
+            }
+        });
+        let wire = Arc::new(WirePipeline::with_test_signer(executor, 5).await);
+        let (transport, server) = ScriptedTransport::new();
+        let (handle, _events) =
+            start_generation_with_wire(transport, clock.clone(), config(), wire);
+        let payload = Bytes::from(vec![0; 65_535]);
+        let mut outgoing = CommandRequest::new(
+            smb_msg::WriteRequest::new(
+                0,
+                FileId::EMPTY,
+                smb_msg::WriteFlags::new(),
+                payload.len() as u32,
+            )
+            .into(),
+        )
+        .with_additional_data(payload)
+        .with_protection(Protection::SignWithChannel);
+        outgoing.message.header.session_id = 5;
+        outgoing.message.header.flags.set_signed(true);
+        let operation = TypedOperation::any_status(outgoing).with_request_deadline(Some(
+            crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(10)),
+        ));
+        let submitter = handle.clone();
+        let submission =
+            tokio::spawn(async move { submitter.submit_operation(operation, None).await });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+
+        let deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let mut closing = std::pin::pin!(handle.close(deadline));
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        // Admission is settled before shutdown joins the gated preparation.
+        assert!(submission.await.unwrap().is_err());
+        clock.advance_to(deadline).await.unwrap();
+        let prematurely_closed = tokio::time::timeout(Duration::from_millis(50), &mut closing)
+            .await
+            .is_ok();
+        release.send(()).unwrap();
+
+        assert!(!prematurely_closed, "close detached the signing job");
+        let report = closing.await.unwrap();
+        assert!(report.timed_out);
+        assert_eq!(report.failed_tasks, 0);
+        assert!(server.captured_client_frames().is_empty());
     }
 
     #[cfg(feature = "sign_cmac_rustcrypto")]
