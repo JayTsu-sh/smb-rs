@@ -474,7 +474,12 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
         names = {unique_path() for _ in range(15)}
         owned = OwnedPaths()
         traffic = []
-        with connect(LOW_CREDITS_URL) as observer:
+        # Give every CREATE a worker so they can contend for SMB credits.
+        with (
+            ThreadPoolExecutor(max_workers=len(names)) as executor,
+            patch.object(client_module, "_EXECUTOR", executor),
+            connect(LOW_CREDITS_URL) as observer,
+        ):
             try:
                 async with delay_reply(
                     LOW_CREDITS_URL, command=5, hold=1, traffic=traffic
@@ -534,13 +539,19 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_rename_and_unlink_waiting_for_credits_never_send_set_info(
         self,
     ):
+        concurrent_opens = 8
         for mutation in ("rename", "unlink"):
             with self.subTest(mutation=mutation):
                 src, dst, other = unique_path(), unique_path(), unique_path()
                 owned = OwnedPaths()
                 traffic = []
                 more_held, release_more = asyncio.Event(), asyncio.Event()
-                with connect(LOW_CREDITS_URL) as observer:
+                # The mutation holds one worker while the opens consume credits.
+                with (
+                    ThreadPoolExecutor(max_workers=concurrent_opens + 1) as executor,
+                    patch.object(client_module, "_EXECUTOR", executor),
+                    connect(LOW_CREDITS_URL) as observer,
+                ):
                     try:
                         for path in (src, other):
                             with owned.opened(path, observer.open_file(path, "x")):
@@ -580,7 +591,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                                 await asyncio.wait_for(held.wait(), 3)
                                 opens = [
                                     asyncio.create_task(open_readonly(client, other))
-                                    for _ in range(8)
+                                    for _ in range(concurrent_opens)
                                 ]
                                 await asyncio.wait_for(wait_for_creates(traffic, 8), 3)
                                 release.set()
