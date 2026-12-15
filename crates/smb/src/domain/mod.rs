@@ -1450,9 +1450,10 @@ impl File {
                         "file delete permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                self.inner.delete().await
+                self.inner.delete(context.request_deadline).await
             })
         })
+        .with_engine_deadline()
     }
 
     /// Renames this file; an existing destination fails with
@@ -1469,9 +1470,12 @@ impl File {
                         "file rename permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                self.inner.rename(destination.as_str(), false).await
+                self.inner
+                    .rename(destination.as_str(), false, context.request_deadline)
+                    .await
             })
         })
+        .with_engine_deadline()
     }
 
     /// Renames this file and atomically replaces an existing destination.
@@ -1487,9 +1491,12 @@ impl File {
                         "file replace permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                self.inner.rename(destination.as_str(), true).await
+                self.inner
+                    .rename(destination.as_str(), true, context.request_deadline)
+                    .await
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn close(&self) -> Operation<'_, CloseOutcome> {

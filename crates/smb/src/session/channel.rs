@@ -1,9 +1,16 @@
+use crate::clock::within_request_deadline;
+use crate::command::CreateObjectSlot;
 use crate::command::Protection;
 use smb_msg::{Command, Dialect};
 
 use super::*;
 
 pub(crate) type ChannelUpstream = Arc<ConnectionCore>;
+
+struct ResponseProtection {
+    unsigned_allowed: bool,
+    encryption_required: bool,
+}
 
 pub struct Channel {
     pub(crate) context: Arc<ChannelContext>,
@@ -28,6 +35,7 @@ impl Channel {
                 .create_object(
                     upstream.connection_object()?,
                     crate::runtime::ObjectKind::Session,
+                    None,
                 )
                 .await?;
             setup_result.set_object(token)?;
@@ -139,28 +147,36 @@ impl ChannelContext {
         dependency: crate::runtime::ObjectToken,
         replay: crate::runtime::ReplayPolicy,
     ) -> crate::Result<(CommandSubmission, CommandResponse)> {
-        let result = match self
+        let deadline = options.request_deadline.clone();
+        let command = options
+            .cmd
+            .unwrap_or_else(|| msg.message.content.associated_cmd());
+        let (message, policy) = within_request_deadline(deadline.as_ref(), async {
+            let message = self.prepare(msg).await?;
+            let policy = self.response_protection(command).await?;
+            Ok((message, policy))
+        })
+        .await?;
+        let result = self
             .upstream
-            .execute_for_with_replay(self.prepare(msg).await?, options, dependency, replay)
+            .execute_for_with_replay(message, options, dependency, replay)
             .await
+            .and_then(|result| {
+                self.verify_incoming(&result.1, policy)?;
+                Ok(result)
+            });
+        if matches!(
+            &result,
+            Err(Error::SignatureVerificationFailed | Error::SessionInvalidated)
+        ) && let Err(recovery_error) = within_request_deadline(
+            deadline.as_ref(),
+            self.upstream.recover_session(self.session_id),
+        )
+        .await
         {
-            Ok(result) => result,
-            Err(error @ (Error::SignatureVerificationFailed | Error::SessionInvalidated)) => {
-                if let Err(recovery_error) = self.upstream.recover_session(self.session_id).await {
-                    tracing::warn!(?recovery_error, "session recovery failed");
-                }
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        if let Err(error @ Error::SessionInvalidated) = self._verify_incoming(&result.1).await {
-            if let Err(recovery_error) = self.upstream.recover_session(self.session_id).await {
-                tracing::warn!(?recovery_error, "session invalidation recovery failed");
-            }
-            return Err(error);
+            tracing::warn!(?recovery_error, "session recovery failed");
         }
-        self._verify_incoming(&result.1).await?;
-        Ok(result)
+        result
     }
 
     pub(crate) async fn create_child_object(
@@ -168,7 +184,7 @@ impl ChannelContext {
         kind: crate::runtime::ObjectKind,
     ) -> crate::Result<crate::runtime::ObjectToken> {
         self.upstream
-            .create_object(self.session_state.object()?, kind)
+            .create_object(self.session_state.object()?, kind, None)
             .await
     }
 
@@ -176,8 +192,9 @@ impl ChannelContext {
         &self,
         parent: crate::runtime::ObjectToken,
         kind: crate::runtime::ObjectKind,
+        slot: Option<CreateObjectSlot>,
     ) -> crate::Result<crate::runtime::ObjectToken> {
-        self.upstream.create_object(parent, kind).await
+        self.upstream.create_object(parent, kind, slot).await
     }
 
     fn new(
@@ -218,22 +235,32 @@ impl ChannelContext {
     /// # Returns
     /// An empty [`crate::Result`] if the message is valid, or an error if the message is invalid.
     async fn _verify_incoming(&self, incoming: &CommandResponse) -> crate::Result<()> {
+        let policy = self
+            .response_protection(incoming.message.header.command)
+            .await?;
+        self.verify_incoming(incoming, policy)
+    }
+
+    async fn response_protection(&self, command: Command) -> crate::Result<ResponseProtection> {
+        let session = self.session_state.session.read().await;
+        Ok(ResponseProtection {
+            encryption_required: session.is_ready() && session.should_encrypt()?,
+            unsigned_allowed: session.allow_unsigned()?
+                && !self.requires_signing(&session, command)?,
+        })
+    }
+
+    fn verify_incoming(
+        &self,
+        incoming: &CommandResponse,
+        policy: ResponseProtection,
+    ) -> crate::Result<()> {
         if matches!(
             incoming.message.header.status()?,
             smb_msg::Status::UserSessionDeleted | smb_msg::Status::NetworkSessionExpired
         ) {
             return Err(Error::SessionInvalidated);
         }
-        // Enforce the negotiated session policy and command-specific protection.
-        let (unsigned_allowed, encryption_required) = {
-            let session = self.session_state.session.read().await;
-            let encryption_required = session.is_ready() && session.should_encrypt()?;
-            (
-                session.allow_unsigned()?
-                    && !self.requires_signing(&session, incoming.message.header.command)?,
-                encryption_required,
-            )
-        };
 
         // Make sure that it's our session.
         if incoming.message.header.session_id == 0 {
@@ -247,13 +274,13 @@ impl ChannelContext {
             ));
         }
         // Make sure encryption is used when required.
-        if !incoming.form.encrypted && encryption_required {
+        if !incoming.form.encrypted && policy.encryption_required {
             return Err(Error::InvalidMessage(
                 "Message not encrypted, but encryption is required for the session!".to_string(),
             ));
         }
         // and signed, unless allowed not to.
-        if !incoming.form.signed_or_encrypted() && !unsigned_allowed {
+        if !incoming.form.signed_or_encrypted() && !policy.unsigned_allowed {
             return Err(Error::InvalidMessage(
                 "Message not signed or encrypted, but signing is required for the session!"
                     .to_string(),

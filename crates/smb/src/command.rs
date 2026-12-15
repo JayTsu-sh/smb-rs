@@ -1,8 +1,14 @@
+use std::sync::{Arc, OnceLock};
+
 use bytes::Bytes;
 use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, Status};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{clock::RequestDeadline, runtime::RequestKey};
+use crate::{
+    clock::RequestDeadline,
+    runtime::{ObjectToken, RequestKey},
+};
 
 #[derive(Debug)]
 pub struct CommandRequest {
@@ -123,16 +129,41 @@ impl CommandSubmission {
 }
 
 /// A successful CREATE belongs to this response until a resource takes it.
+pub(crate) type CreateObjectSlot = Arc<OnceLock<ObjectToken>>;
+type CreateReleaseReply = oneshot::Sender<crate::Result<()>>;
+type AbandonedCreate =
+    Box<dyn FnOnce(Option<CreateObjectSlot>, Option<CreateReleaseReply>) + Send + Sync>;
+
 #[derive(Default)]
-pub(crate) struct CreateCleanup(Option<Box<dyn FnOnce() + Send + Sync>>);
+pub(crate) struct CreateCleanup {
+    close: Option<AbandonedCreate>,
+    object: Option<CreateObjectSlot>,
+}
 
 impl CreateCleanup {
-    pub(crate) fn arm(&mut self, close: impl FnOnce() + Send + Sync + 'static) {
-        self.0 = Some(Box::new(close));
+    pub(crate) fn arm(
+        &mut self,
+        close: impl FnOnce(Option<CreateObjectSlot>, Option<CreateReleaseReply>) + Send + Sync + 'static,
+    ) {
+        self.close = Some(Box::new(close));
+        self.object = Some(Arc::default());
+    }
+
+    pub(crate) fn object_slot(&self) -> Option<CreateObjectSlot> {
+        self.object.clone()
     }
 
     pub(crate) fn disarm(&mut self) {
-        self.0 = None;
+        self.close = None;
+    }
+
+    pub(crate) async fn release(mut self) -> crate::Result<()> {
+        let Some(close) = self.close.take() else {
+            return Ok(());
+        };
+        let (reply, result) = oneshot::channel();
+        close(self.object.take(), Some(reply));
+        result.await.map_err(|_| crate::Error::OutcomeUnknown)?
     }
 }
 
@@ -140,15 +171,15 @@ impl std::fmt::Debug for CreateCleanup {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CreateCleanup")
-            .field("armed", &self.0.is_some())
+            .field("armed", &self.close.is_some())
             .finish()
     }
 }
 
 impl Drop for CreateCleanup {
     fn drop(&mut self) {
-        if let Some(close) = self.0.take() {
-            close();
+        if let Some(close) = self.close.take() {
+            close(self.object.take(), None);
         }
     }
 }

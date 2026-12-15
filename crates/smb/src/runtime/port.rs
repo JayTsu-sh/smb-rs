@@ -19,7 +19,8 @@ use smb_fscc::{
 };
 use smb_msg::{AdditionalInfo, CreateOptions, NotifyFilter, SrvEnumerateSnapshotsRequest, Status};
 use sspi::{AuthIdentity, Secret, Username};
-use tokio_util::task::TaskTracker;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
 use super::metadata;
@@ -27,6 +28,7 @@ pub(crate) use crate::clock::RequestDeadline;
 use crate::{
     Error,
     client::{Client as ProtocolClient, ClientConfig as ProtocolClientConfig, UncPath},
+    command::CreateCleanup,
     resource::{
         Directory as ProtocolDirectory, File as ProtocolFile, FileCreateArgs, Pipe as ProtocolPipe,
         Resource as ProtocolResource, ResourceHandle, file::FileOperationOptions,
@@ -205,14 +207,19 @@ pub(crate) enum RuntimeResource {
 
 struct ResourceGuard {
     resource: Option<ProtocolResource>,
-    cleanup: ResourceCleanup,
+    cleanup: CreateCleanup,
+    release: Option<mpsc::OwnedPermit<ResourceRelease>>,
 }
 
 impl ResourceGuard {
-    fn new(resource: ProtocolResource, cleanup: ResourceCleanup) -> Self {
+    fn new(
+        (resource, cleanup): (ProtocolResource, CreateCleanup),
+        release: mpsc::OwnedPermit<ResourceRelease>,
+    ) -> Self {
         Self {
             resource: Some(resource),
             cleanup,
+            release: Some(release),
         }
     }
 
@@ -224,66 +231,106 @@ impl ResourceGuard {
     }
 
     fn into_resource(mut self) -> crate::Result<ProtocolResource> {
+        self.cleanup.disarm();
+        self.release.take();
         self.resource
             .take()
             .ok_or_else(|| Error::InvalidState("guarded resource was already closed".to_string()))
     }
 
-    async fn close(self) -> crate::Result<()> {
-        let tracker = self.cleanup.clone();
-        let resource = self.into_resource()?;
-        let cleanup = tracker.spawn(close_guarded_resource(resource));
-        cleanup.await?
-    }
-}
-
-#[derive(Clone)]
-struct ResourceCleanup {
-    tasks: TaskTracker,
-    runtime: tokio::runtime::Handle,
-}
-
-impl ResourceCleanup {
-    fn new() -> Self {
-        Self {
-            tasks: TaskTracker::new(),
-            runtime: tokio::runtime::Handle::current(),
+    fn release(&mut self, reply: Option<oneshot::Sender<crate::Result<()>>>) {
+        if let Some(permit) = self.release.take() {
+            permit.send(ResourceRelease {
+                cleanup: std::mem::take(&mut self.cleanup),
+                reply,
+            });
         }
     }
 
-    fn spawn<F, T>(&self, cleanup: F) -> tokio::task::JoinHandle<T>
-    where
-        F: std::future::Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.tasks.spawn_on(cleanup, &self.runtime)
-    }
-
-    async fn close_and_wait(&self) {
-        self.tasks.close();
-        self.tasks.wait().await;
+    async fn close(mut self) -> crate::Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.release(Some(reply));
+        result.await.map_err(|_| Error::RuntimeTerminated)?
     }
 }
 
 impl Drop for ResourceGuard {
     fn drop(&mut self) {
-        let Some(resource) = self.resource.take() else {
-            return;
-        };
-        let cleanup = self.cleanup.spawn(close_guarded_resource(resource));
-        std::mem::drop(cleanup);
+        self.release(None);
     }
 }
 
-async fn close_guarded_resource(resource: ProtocolResource) -> crate::Result<()> {
-    let handle = resource
-        .handle()
-        .ok_or_else(|| Error::InvalidState("guarded resource has no handle".into()))?;
-    let result = handle.close().await;
-    if let Err(error) = &result {
-        tracing::warn!(?error, "resource cleanup failed");
+struct ResourceRelease {
+    cleanup: CreateCleanup,
+    reply: Option<oneshot::Sender<crate::Result<()>>>,
+}
+
+struct ResourceCleanup {
+    releases: mpsc::Sender<ResourceRelease>,
+    closing: CancellationToken,
+    worker: TaskTracker,
+}
+
+impl ResourceCleanup {
+    fn new() -> Self {
+        const RELEASE_CAPACITY: usize = 64;
+        const CONCURRENT_RELEASES: usize = 8;
+        let (releases, receiver) = mpsc::channel(RELEASE_CAPACITY);
+        let closing = CancellationToken::new();
+        let worker = TaskTracker::new();
+        let _worker = worker.spawn({
+            let closing = closing.clone();
+            async move {
+                futures_util::stream::unfold(receiver, |mut receiver| {
+                    let closing = &closing;
+                    async move {
+                        let release = tokio::select! {
+                            biased;
+                            _ = closing.cancelled(), if !receiver.is_closed() => {
+                                receiver.close();
+                                receiver.recv().await
+                            }
+                            release = receiver.recv() => release,
+                        };
+                        release.map(|release| (release, receiver))
+                    }
+                })
+                .for_each_concurrent(CONCURRENT_RELEASES, |release: ResourceRelease| async move {
+                    let result = release.cleanup.release().await;
+                    if let Err(error) = &result {
+                        tracing::warn!(?error, "resource cleanup failed");
+                    }
+                    if let Some(reply) = release.reply {
+                        let _ = reply.send(result);
+                    }
+                })
+                .await;
+            }
+        });
+        Self {
+            releases,
+            closing,
+            worker,
+        }
     }
-    result
+
+    async fn reserve(&self) -> crate::Result<mpsc::OwnedPermit<ResourceRelease>> {
+        // Reserve before CREATE so that dropping an opened handle needs only
+        // a nonblocking command, including when share close has begun.
+        tokio::select! {
+            biased;
+            _ = self.closing.cancelled() => Err(Error::ConnectionClosed),
+            permit = self.releases.clone().reserve_owned() => {
+                permit.map_err(|_| Error::ConnectionClosed)
+            }
+        }
+    }
+
+    async fn close_and_wait(&self) {
+        self.closing.cancel();
+        self.worker.close();
+        self.worker.wait().await;
+    }
 }
 
 impl From<ProtocolResource> for RuntimeResource {
@@ -344,8 +391,9 @@ impl RuntimeShare {
             options: CreateOptions::new().with_open_reparse_point(true),
             ..FileCreateArgs::make_open_existing(access)
         };
-        let resource = self.inner.create(path, &args).await?;
-        let guard = ResourceGuard::new(resource, self.resource_cleanup.clone());
+        let release = self.resource_cleanup.reserve().await?;
+        let resource = self.inner.create_guarded(path, &args).await?;
+        let guard = ResourceGuard::new(resource, release);
         if let Err(error) = metadata::reject_reparse(guard.handle()?).await {
             let _ = guard.close().await;
             return Err(error);
@@ -360,9 +408,11 @@ impl RuntimeShare {
         write_dacl: bool,
         request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeResource> {
-        self.open_security_handle(path, read_control, write_dacl, request_deadline)
-            .await
-            .map(RuntimeResource::from)
+        let (resource, mut cleanup) = self
+            .open_security_handle(path, read_control, write_dacl, request_deadline)
+            .await?;
+        cleanup.disarm();
+        Ok(RuntimeResource::from(resource))
     }
 
     async fn open_security_handle(
@@ -371,13 +421,13 @@ impl RuntimeShare {
         read_control: bool,
         write_dacl: bool,
         request_deadline: Option<RequestDeadline>,
-    ) -> crate::Result<ProtocolResource> {
+    ) -> crate::Result<(ProtocolResource, CreateCleanup)> {
         let access = security_resource_access(read_control, write_dacl);
         let args = FileCreateArgs {
             request_deadline,
             ..FileCreateArgs::make_open_existing(access)
         };
-        self.inner.create(path, &args).await
+        self.inner.create_guarded(path, &args).await
     }
 
     pub(crate) async fn query_path_security(
@@ -385,9 +435,10 @@ impl RuntimeShare {
         path: &str,
         dacl: bool,
     ) -> crate::Result<SecurityDescriptor> {
+        let release = self.resource_cleanup.reserve().await?;
         let resource = ResourceGuard::new(
             self.open_security_handle(path, true, false, None).await?,
-            self.resource_cleanup.clone(),
+            release,
         );
         let result = query_security(resource.handle()?, dacl).await;
         let close = resource.close().await;
@@ -406,9 +457,10 @@ impl RuntimeShare {
         descriptor: SecurityDescriptor,
         dacl: bool,
     ) -> crate::Result<()> {
+        let release = self.resource_cleanup.reserve().await?;
         let resource = ResourceGuard::new(
             self.open_security_handle(path, false, dacl, None).await?,
-            self.resource_cleanup.clone(),
+            release,
         );
         let result = set_security(resource.handle()?, descriptor, dacl).await;
         let close = resource.close().await;
@@ -496,6 +548,7 @@ impl RuntimeShare {
     }
 
     pub(crate) async fn close(&self) -> crate::Result<()> {
+        self.inner.stop_admission();
         self.resource_cleanup.close_and_wait().await;
         self.inner.disconnect().await
     }
@@ -984,19 +1037,30 @@ impl RuntimeFile {
             .await
     }
 
-    pub(crate) async fn delete(&self) -> crate::Result<()> {
+    pub(crate) async fn delete(
+        &self,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<()> {
         self.inner
-            .set_info(FileDispositionInformation::default())
+            .set_info_with_deadline(FileDispositionInformation::default(), request_deadline)
             .await
     }
 
-    pub(crate) async fn rename(&self, path: &str, replace: bool) -> crate::Result<()> {
+    pub(crate) async fn rename(
+        &self,
+        path: &str,
+        replace: bool,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<()> {
         self.inner
-            .set_info(FileRenameInformation {
-                replace_if_exists: replace.into(),
-                root_directory: 0,
-                file_name: path.into(),
-            })
+            .set_info_with_deadline(
+                FileRenameInformation {
+                    replace_if_exists: replace.into(),
+                    root_directory: 0,
+                    file_name: path.into(),
+                },
+                request_deadline,
+            )
             .await
     }
 

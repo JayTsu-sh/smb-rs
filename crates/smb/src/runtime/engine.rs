@@ -10,7 +10,7 @@ use super::state::{
 };
 use super::wire::WirePipeline;
 use crate::clock::{Clock, MonotonicTime};
-use crate::command::CommandRequest;
+use crate::command::{CommandRequest, CreateObjectSlot};
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::error::NetworkFailure;
@@ -23,10 +23,10 @@ use smb_msg::{
 use smb_transport::{
     SendFrame, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError, TransportFrame,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -214,12 +214,14 @@ impl RuntimeHandle {
         &self,
         parent: ObjectToken,
         kind: ObjectKind,
+        slot: Option<CreateObjectSlot>,
     ) -> Result<ObjectToken, RuntimeError> {
         let (reply, result) = oneshot::channel();
         self.control
             .send(ControlCommand::CreateObject {
                 parent,
                 kind,
+                slot,
                 reply,
             })
             .await
@@ -347,6 +349,7 @@ impl RuntimeHandle {
         self.operations
             .try_send(OperationAdmission {
                 operation,
+                cleanup: false,
                 deadline,
                 acknowledge,
                 terminal: Some(terminal),
@@ -373,6 +376,7 @@ impl RuntimeHandle {
         self.operations
             .try_send(OperationAdmission {
                 operation,
+                cleanup: false,
                 deadline,
                 acknowledge,
                 terminal: None,
@@ -553,6 +557,7 @@ struct AdmissionCommand {
 
 struct OperationAdmission {
     operation: TypedOperation,
+    cleanup: bool,
     deadline: Option<MonotonicTime>,
     acknowledge: oneshot::Sender<Result<OperationSubmission, RuntimeError>>,
     terminal: Option<oneshot::Sender<Result<OperationResult, RuntimeError>>>,
@@ -579,14 +584,20 @@ struct OperationPending {
     caller_completed: bool,
 }
 
+struct OrphanClose {
+    operation: TypedOperation,
+    object: Option<CreateObjectSlot>,
+    reply: Option<oneshot::Sender<crate::Result<()>>>,
+}
+
 #[derive(Clone)]
 struct OrphanCloses {
-    commands: mpsc::Sender<TypedOperation>,
+    commands: mpsc::Sender<OrphanClose>,
     overflow: CancellationToken,
 }
 
 impl OrphanCloses {
-    fn new(capacity: usize) -> (Self, mpsc::Receiver<TypedOperation>) {
+    fn new(capacity: usize) -> (Self, mpsc::Receiver<OrphanClose>) {
         let (commands, receiver) = mpsc::channel(capacity.max(1));
         (
             Self {
@@ -597,10 +608,10 @@ impl OrphanCloses {
         )
     }
 
-    fn submit(self, operation: TypedOperation) {
+    fn submit(self, close: OrphanClose) {
         // On a full cleanup queue the generation must be retired so the
         // server releases the handle. A closed queue is already retiring.
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.commands.try_send(operation) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.commands.try_send(close) {
             self.overflow.cancel();
         }
     }
@@ -616,7 +627,7 @@ struct RequestAuthority {
     frame_members: HashMap<RequestKey, Arc<[RequestKey]>>,
     frame_cancellations: HashMap<RequestKey, CancellationToken>,
     preparation_cancellations: HashMap<RequestKey, CancellationToken>,
-    deferred_cancellations: HashMap<RequestKey, MonotonicTime>,
+    deferred_cancellations: HashSet<RequestKey>,
     notifications: Option<mpsc::Sender<crate::command::CommandResponse>>,
     large_mtu: bool,
     target_credits: u32,
@@ -626,6 +637,7 @@ enum ControlCommand {
     CreateObject {
         parent: ObjectToken,
         kind: ObjectKind,
+        slot: Option<CreateObjectSlot>,
         reply: oneshot::Sender<Result<ObjectToken, RuntimeError>>,
     },
     LoseObjectGeneration {
@@ -754,6 +766,7 @@ struct ActiveWrite {
     progressed: Arc<AtomicUsize>,
     progress_ready: Arc<Notify>,
     reported: usize,
+    preparing: Arc<AtomicBool>,
     future: WriteStepFuture,
 }
 
@@ -815,6 +828,8 @@ fn write_step(
     let progress_ready = Arc::new(Notify::new());
     let future_progressed = Arc::clone(&progressed);
     let future_progress_ready = Arc::clone(&progress_ready);
+    let preparing = Arc::new(AtomicBool::new(false));
+    let future_preparing = Arc::clone(&preparing);
     let future = AssertUnwindSafe(async move {
         if command.cancel_before_write.is_cancelled() {
             return WriteStep {
@@ -828,13 +843,17 @@ fn write_step(
         let frame = match command.payload {
             WritePayload::Sealed(frame) => frame,
             WritePayload::Compound(mut requests) => {
-                let prepared = tokio::select! {
-                    biased;
-                    _ = command.cancel_before_write.cancelled() => {
-                        return WriteStep { transport, result: WriteStepResult::Cancelled };
-                    }
-                    prepared = wire.transform_outgoing_compound(&mut requests) => prepared,
-                };
+                future_preparing.store(true, Ordering::Relaxed);
+                let prepared = wire
+                    .transform_outgoing_compound(&mut requests, command.cancel_before_write.clone())
+                    .await;
+                future_preparing.store(false, Ordering::Relaxed);
+                if command.cancel_before_write.is_cancelled() {
+                    return WriteStep {
+                        transport,
+                        result: WriteStepResult::Cancelled,
+                    };
+                }
                 match prepared {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -920,6 +939,7 @@ fn write_step(
         progressed,
         progress_ready,
         reported: 0,
+        preparing,
         future,
     }
 }
@@ -983,7 +1003,7 @@ async fn owner_task(
         frame_members: HashMap::new(),
         frame_cancellations: HashMap::new(),
         preparation_cancellations: HashMap::new(),
-        deferred_cancellations: HashMap::new(),
+        deferred_cancellations: HashSet::new(),
         notifications: None,
         large_mtu: false,
         target_credits: config.target_credits,
@@ -1010,6 +1030,7 @@ async fn owner_task(
                         key: active.key,
                         bytes,
                     },
+                    clock.now(),
                     &mut authority,
                     &event_tx,
                     config.emit_events,
@@ -1052,6 +1073,7 @@ async fn owner_task(
                                 pump: PumpName::Read,
                                 error,
                             },
+                            clock.now(),
                             &mut authority,
                             &event_tx,
                             config.emit_events,
@@ -1074,6 +1096,7 @@ async fn owner_task(
             };
             if process_or_enqueue_io(
                 IoEvent::Inbound(frame),
+                clock.now(),
                 &wire,
                 &mut authority,
                 &event_tx,
@@ -1345,6 +1368,7 @@ async fn owner_task(
                         Err(error) => {
                             process_io(
                                 IoEvent::Failed { pump: PumpName::Read, error },
+                                clock.now(),
                                 &mut authority,
                                 &event_tx,
                                 config.emit_events,
@@ -1383,6 +1407,7 @@ async fn owner_task(
                 if unreported > 0 {
                     process_io(
                         IoEvent::WriteProgress { key, bytes: unreported },
+                        clock.now(),
                         &mut authority,
                         &event_tx,
                         config.emit_events,
@@ -1399,7 +1424,8 @@ async fn owner_task(
                                 if let Some(members) = authority.frame_members.remove(&key) {
                                     for member in members.iter().copied() {
                                         authority.early_responses.remove(&member);
-                                        if let Some(now) = authority.deferred_cancellations.remove(&member) {
+                                        if authority.deferred_cancellations.remove(&member) {
+                                            let now = clock.now();
                                             settle_request_event(&mut authority, OwnerEvent::Cancel { key: member, now });
                                             authority.state.reduce(OwnerEvent::WriteAborted { key: member });
                                         } else {
@@ -1412,6 +1438,7 @@ async fn owner_task(
                                 advance_deadlines(clock.now(), &mut authority, &mut send_queue);
                                 process_io(
                                     IoEvent::WriteCancelled(key),
+                                    clock.now(),
                                     &mut authority,
                                     &event_tx,
                                     config.emit_events,
@@ -1421,6 +1448,7 @@ async fn owner_task(
                             WriteStepResult::Cancelled => {
                                 process_io(
                                     IoEvent::WriteCancelled(key),
+                                    clock.now(),
                                     &mut authority,
                                     &event_tx,
                                     config.emit_events,
@@ -1433,6 +1461,7 @@ async fn owner_task(
                                     Ok(()) => {
                                         process_io(
                                             IoEvent::WriteComplete(key),
+                                            clock.now(),
                                             &mut authority,
                                             &event_tx,
                                             config.emit_events,
@@ -1442,6 +1471,7 @@ async fn owner_task(
                                     Err(error) => {
                                         process_io(
                                             IoEvent::Failed { pump: PumpName::Write, error },
+                                            clock.now(),
                                             &mut authority,
                                             &event_tx,
                                             config.emit_events,
@@ -1478,6 +1508,7 @@ async fn owner_task(
                 if bytes > 0
                     && process_io(
                         IoEvent::WriteProgress { key: active.key, bytes },
+                        clock.now(),
                         &mut authority,
                         &event_tx,
                         config.emit_events,
@@ -1495,23 +1526,38 @@ async fn owner_task(
                     process_admission(command, &mut authority.state, &mut authority.terminals, &mut send_queue);
                 }
             },
-            Some(operation) = orphan_close_rx.recv(),
+            Some(OrphanClose { operation, object, reply }) = orphan_close_rx.recv(),
                 if waiting_operations.len() < OPERATION_LOOKAHEAD
                     && orphan_close_results.len() < config.admission_capacity.max(1) => {
+                if let Some(object) = object.as_ref().and_then(|slot| slot.get()) {
+                    let _ = authority.objects.complete_close(*object);
+                }
                 let (acknowledge, acknowledged) = oneshot::channel();
                 let (terminal, completion) = oneshot::channel();
                 let deadline = clock.now().saturating_add(config.tombstone_drain_timeout);
                 waiting_operations.push_front(OperationAdmission {
-                    operation, deadline: Some(deadline), acknowledge, terminal: Some(terminal),
+                    operation, cleanup: true, deadline: Some(deadline), acknowledge, terminal: Some(terminal),
                 });
                 credit_bypasses = 0;
                 orphan_close_results.push(async move {
-                    acknowledged.await.map_err(|_| RuntimeError::OwnerTerminated)??;
-                    let response = completion.await.map_err(|_| RuntimeError::OwnerTerminated)??;
-                    match response.response.message.header.status() {
-                        Ok(Status::Success | Status::FileClosed) => Ok(()),
-                        _ => Err(RuntimeError::Wire("abandoned-create-close-status")),
+                    let result = async {
+                        acknowledged.await.map_err(|_| RuntimeError::OwnerTerminated)??;
+                        let response = completion.await.map_err(|_| RuntimeError::OwnerTerminated)??;
+                        match response.response.message.header.status() {
+                            Ok(Status::Success | Status::FileClosed) => Ok(()),
+                            _ => Err(RuntimeError::Wire("abandoned-create-close-status")),
+                        }
+                    }.await;
+                    if let Some(reply) = reply {
+                        if matches!(result, Err(RuntimeError::Object(_))) {
+                            // An ordinary guard is tied to its original tree.
+                            // A revoked ancestor owns the remaining cleanup.
+                            let _ = reply.send(Err(crate::Error::StaleObject));
+                            return Ok(());
+                        }
+                        let _ = reply.send(result.as_ref().map(|_| ()).map_err(|_| crate::Error::OutcomeUnknown));
                     }
+                    result
                 }.boxed());
             },
             command = operation_rx.recv(), if !operation_rx.is_closed() && waiting_operations.len() < OPERATION_LOOKAHEAD => {
@@ -1671,7 +1717,15 @@ async fn finish_active_write(
         result = &mut active_write.future => {
             if result.is_ok() { (1, 0, false) } else { (0, 1, false) }
         }
-        _ = &mut sleep => (0, 1, true),
+        _ = &mut sleep => {
+            // Shutdown has cancelled the frame. A pending transform must
+            // still join its blocking crypto before dropping the writer.
+            if active_write.preparing.load(Ordering::Relaxed) && active_write.future.await.is_ok() {
+                (1, 0, true)
+            } else {
+                (0, 1, true)
+            }
+        }
     }
 }
 
@@ -1708,7 +1762,12 @@ async fn process_operation_admission(
     }
     if authority.operation_pending.len() >= authority.state.operation_limit()
         || preparation_order.len() >= authority.state.operation_limit()
+        || authority.state.admitted_operations() >= authority.state.operation_limit()
+            && command.cleanup
     {
+        if command.cleanup {
+            return Some(command);
+        }
         let error = RuntimeError::Admission(AdmissionError::OperationsExhausted);
         if let Some(terminal) = command.terminal {
             let _ = terminal.send(Err(error.clone()));
@@ -2161,13 +2220,22 @@ async fn handle_control(
         ControlCommand::CreateObject {
             parent,
             kind,
+            slot,
             reply,
         } => {
+            if reply.is_closed() {
+                return false;
+            }
             let result = authority
                 .objects
                 .create_child(parent, kind)
                 .map_err(RuntimeError::Object);
-            let _ = reply.send(result);
+            if let (Some(slot), Ok(object)) = (slot, &result) {
+                let _ = slot.set(*object);
+            }
+            if let Err(Ok(object)) = reply.send(result) {
+                let _ = authority.objects.complete_close(object);
+            }
             false
         }
         ControlCommand::LoseObjectGeneration { reply } => {
@@ -2303,7 +2371,7 @@ async fn handle_control(
                 {
                     cancellation.cancel();
                 }
-                authority.deferred_cancellations.entry(key).or_insert(now);
+                authority.deferred_cancellations.insert(key);
                 return false;
             }
             settle_request_event(authority, OwnerEvent::Cancel { key, now });
@@ -2402,6 +2470,7 @@ fn dispatch_next(
 #[allow(clippy::too_many_arguments)]
 async fn process_or_enqueue_io(
     event: IoEvent,
+    now: MonotonicTime,
     wire: &Arc<WirePipeline>,
     authority: &mut RequestAuthority,
     event_tx: &mpsc::Sender<RuntimeEvent>,
@@ -2413,7 +2482,7 @@ async fn process_or_enqueue_io(
     next_inbound_sequence: &mut u64,
 ) -> bool {
     let IoEvent::Inbound(frame) = event else {
-        return process_io(event, authority, event_tx, emit_events, fatal).await;
+        return process_io(event, now, authority, event_tx, emit_events, fatal).await;
     };
     let sequence = *next_inbound_sequence;
     let Some(next) = sequence.checked_add(1) else {
@@ -2490,6 +2559,7 @@ fn finish_prepared_inbound(
 
 async fn process_io(
     event: IoEvent,
+    now: MonotonicTime,
     authority: &mut RequestAuthority,
     event_tx: &mpsc::Sender<RuntimeEvent>,
     emit_events: bool,
@@ -2503,10 +2573,7 @@ async fn process_io(
                 .remove(&key)
                 .unwrap_or_else(|| Arc::from([key]));
             for member in members.iter().copied() {
-                let now = authority
-                    .deferred_cancellations
-                    .remove(&member)
-                    .unwrap_or(MonotonicTime::ZERO);
+                authority.deferred_cancellations.remove(&member);
                 let effects = authority
                     .state
                     .reduce(OwnerEvent::Cancel { key: member, now });
@@ -2537,7 +2604,7 @@ async fn process_io(
                     key: member,
                     event: RequestProgress::WriteProgress { bytes },
                 });
-                if let Some(now) = authority.deferred_cancellations.remove(&member) {
+                if authority.deferred_cancellations.remove(&member) {
                     let effects = authority
                         .state
                         .reduce(OwnerEvent::Cancel { key: member, now });
@@ -2561,7 +2628,7 @@ async fn process_io(
                     key: member,
                     event: RequestProgress::WriteComplete,
                 });
-                if let Some(now) = authority.deferred_cancellations.remove(&member) {
+                if authority.deferred_cancellations.remove(&member) {
                     let effects = authority
                         .state
                         .reduce(OwnerEvent::Cancel { key: member, now });
@@ -2684,8 +2751,12 @@ fn process_decoded_response(
             file_id: created.file_id,
         });
         let closer = authority.orphan_closes.clone();
-        message.create_cleanup.arm(move || {
-            closer.submit(TypedOperation::any_status(close).with_dependency(dependency));
+        message.create_cleanup.arm(move |object, reply| {
+            closer.submit(OrphanClose {
+                operation: TypedOperation::any_status(close).with_dependency(dependency),
+                object,
+                reply,
+            });
         });
     }
     // Credits belong to the authenticated response header. A bad I/O
@@ -3494,7 +3565,7 @@ mod tests {
             frame_members: HashMap::new(),
             frame_cancellations: HashMap::new(),
             preparation_cancellations: HashMap::new(),
-            deferred_cancellations: HashMap::new(),
+            deferred_cancellations: HashSet::new(),
             notifications: None,
             large_mtu: false,
             target_credits: config.target_credits,
@@ -3669,6 +3740,7 @@ mod tests {
             .operations
             .try_send(OperationAdmission {
                 operation: create_operation(),
+                cleanup: false,
                 deadline: None,
                 acknowledge,
                 terminal: None,
@@ -4599,15 +4671,15 @@ mod tests {
         let clock = Arc::new(ManualClock::new());
         let (handle, _events) = start_generation(transport, clock.clone(), config());
         let session = handle
-            .create_object(handle.connection_object(), ObjectKind::Session)
+            .create_object(handle.connection_object(), ObjectKind::Session, None)
             .await
             .unwrap();
         let share = handle
-            .create_object(session, ObjectKind::Share)
+            .create_object(session, ObjectKind::Share, None)
             .await
             .unwrap();
         let resource = handle
-            .create_object(share, ObjectKind::Resource)
+            .create_object(share, ObjectKind::Resource, None)
             .await
             .unwrap();
         assert_eq!(handle.lose_object_generation().await.unwrap(), 4);
@@ -5113,6 +5185,129 @@ mod tests {
             server.push_server_frame(echo_response(key.message_id));
             assert_eq!(handle.await_operation(key).await.unwrap().key, key);
         }
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn close_deadline_joins_started_compound_crypto() {
+        let clock = ManualClock::new();
+        let cancellation = CancellationToken::new();
+        let started = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel();
+        let executor = BoundedCryptoExecutor::new(1).with_start_hook({
+            let started = started.clone();
+            let released = std::sync::Mutex::new(released);
+            move || {
+                started.notify_one();
+                released.lock().unwrap().recv().unwrap();
+            }
+        });
+        let session_id = 5;
+        let wire = Arc::new(WirePipeline::with_test_signer(executor, session_id).await);
+        let gate = GateControl::new();
+        let key = RequestKey::new(GenerationId::new(1), 10);
+        let next = RequestKey::new(key.generation, 11);
+        let requests = [key, next].map(|member| {
+            let mut request = CommandRequest::new(
+                smb_msg::SessionSetupRequest::new(
+                    vec![0; 40 * 1024],
+                    smb_msg::SessionSecurityMode::new(),
+                    smb_msg::SetupRequestFlags::new(),
+                    smb_msg::NegotiateCapabilities::new(),
+                )
+                .into(),
+            )
+            .with_protection(Protection::SignWithChannel);
+            request.message.header.session_id = session_id;
+            request.message.header.message_id = member.message_id;
+            request.message.header.flags.set_signed(true);
+            request
+        });
+        let mut active = write_step(
+            Box::new(GatedWrite {
+                control: gate.clone(),
+                progress_before_release: false,
+            }),
+            WriteCommand {
+                key,
+                members: Arc::from([key, next]),
+                payload: WritePayload::Compound(requests.into()),
+                cancel_before_write: cancellation.clone(),
+                start_deadline: None,
+            },
+            wire,
+        );
+        tokio::select! {
+            _ = started.notified() => {}
+            _ = &mut active.future => panic!("preparation completed while crypto was gated"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("compound signing did not start"),
+        }
+        cancellation.cancel();
+        let mut close =
+            std::pin::pin!(finish_active_write(Some(active), &clock, Some(clock.now())));
+        let still_joining = futures_util::poll!(&mut close).is_pending();
+        release.send(()).unwrap();
+        assert!(still_joining);
+        assert_eq!(close.await, (1, 0, true));
+        assert!(gate.frames.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatched_compound_cancel_drains_from_wire_commitment() {
+        let (script, server) = ScriptedTransport::new();
+        let (read, _) = script.split().unwrap();
+        let gate = GateControl::new();
+        let transport = Box::new(GatedTransport {
+            read,
+            control: gate.clone(),
+            progress_before_release: false,
+        });
+        let clock = Arc::new(ManualClock::new());
+        let (handle, mut events) = start_generation(transport, clock.clone(), config());
+        let siblings = handle
+            .submit_compound_detached(
+                vec![echo_operation(), echo_operation(), echo_operation()],
+                None,
+            )
+            .await
+            .unwrap();
+        let [first, middle, last] = [siblings[0].key, siblings[1].key, siblings[2].key];
+        gate.began.notified().await;
+        handle.cancel(middle, clock.now()).unwrap();
+        // The control channel is FIFO. Wait until cancellation has been deferred.
+        handle
+            .create_object(handle.connection_object(), ObjectKind::Session, None)
+            .await
+            .unwrap();
+        clock.advance(Duration::from_secs(6)).await.unwrap();
+
+        gate.release.notify_one();
+        wait_for_write(&mut events, first).await;
+        // Let the owner check the drain timer while no late reply is available.
+        handle
+            .create_object(handle.connection_object(), ObjectKind::Session, None)
+            .await
+            .unwrap();
+        for key in [first, last] {
+            server.push_server_frame(echo_response(key.message_id));
+            assert_eq!(handle.await_operation(key).await.unwrap().key, key);
+        }
+        assert!(matches!(
+            handle.await_operation(middle).await,
+            Err(RuntimeError::Terminal(TerminalOutcome::OutcomeUnknown))
+        ));
+        server.push_server_frame(echo_response(middle.message_id));
+        let probe = handle
+            .submit_operation(echo_operation(), None)
+            .await
+            .unwrap();
+        gate.release.notify_one();
+        wait_for_write(&mut events, probe.key).await;
+        server.push_server_frame(echo_response(probe.key.message_id));
+        let key = probe.key;
+        assert_eq!(probe.completion().await.unwrap().key, key);
+        clock.advance(Duration::from_secs(6)).await.unwrap();
+        assert!(handle.shutdown_reason().is_none());
     }
 
     #[tokio::test]

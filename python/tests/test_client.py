@@ -105,12 +105,15 @@ def exclusive_create_requests(traffic, candidates):
 
 
 @asynccontextmanager
-async def delay_reply(url, *, command=9, hold=2, traffic=None, accepted=None):
-    """Forward Samba traffic intact, withholding one successful reply."""
+async def delay_reply(
+    url, *, command=9, hold=2, traffic=None, accepted=None, additional_holds=None
+):
+    """Forward Samba traffic intact, withholding selected successful replies."""
     upstream = urlsplit(url)
     counts = []
     withheld = asyncio.Event()
     release = asyncio.Event()
+    holds = {hold: (withheld, release), **(additional_holds or {})}
     connections = set()
 
     async def relay(reader, writer):
@@ -139,9 +142,10 @@ async def delay_reply(url, *, command=9, hold=2, traffic=None, accepted=None):
                 counts.append(
                     int.from_bytes(data[68:72], "little") if command == 9 else 0
                 )
-                if len(counts) == hold:
-                    withheld.set()
-                    await release.wait()
+                if len(counts) in holds:
+                    reply_held, reply_release = holds[len(counts)]
+                    reply_held.set()
+                    await reply_release.wait()
             writer.writelines((header, data))
             await writer.drain()
 
@@ -181,7 +185,8 @@ async def delay_reply(url, *, command=9, hold=2, traffic=None, accepted=None):
         async with server:
             yield f"smb://127.0.0.1:{port}{upstream.path}", counts, withheld, release
     finally:
-        release.set()
+        for _, reply_release in holds.values():
+            reply_release.set()
         tasks = tuple(connections)
         for task in tasks:
             task.cancel()
@@ -522,6 +527,126 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         for reply in smb_frames(traffic, "response", 5, success=True):
                             if reply[24:32] in requests:
                                 owned.paths.add(requests[reply[24:32]])
+            finally:
+                owned.remove(observer)
+
+    @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
+    async def test_expired_rename_and_unlink_waiting_for_credits_never_send_set_info(
+        self,
+    ):
+        for mutation in ("rename", "unlink"):
+            with self.subTest(mutation=mutation):
+                src, dst, other = unique_path(), unique_path(), unique_path()
+                owned = OwnedPaths()
+                traffic = []
+                more_held, release_more = asyncio.Event(), asyncio.Event()
+                with connect(LOW_CREDITS_URL) as observer:
+                    try:
+                        for path in (src, other):
+                            with owned.opened(path, observer.open_file(path, "x")):
+                                pass
+                        async with delay_reply(
+                            LOW_CREDITS_URL,
+                            command=5,
+                            hold=1,
+                            traffic=traffic,
+                            additional_holds={2: (more_held, release_more)},
+                        ) as (url, _, held, release):
+                            client = await AsyncClient.connect(
+                                url,
+                                username=USERNAME,
+                                password=PASSWORD,
+                                operation_timeout=0.75,
+                            )
+                            opens = []
+
+                            async def wait_for_creates(traffic, count):
+                                while (
+                                    sum(1 for _ in smb_frames(traffic, "request", 5))
+                                    < count
+                                ):
+                                    await asyncio.sleep(0.005)
+
+                            async def open_readonly(client, path):
+                                async with await client.open_file(path, "r"):
+                                    pass
+
+                            change = asyncio.create_task(
+                                client.rename(src, dst)
+                                if mutation == "rename"
+                                else client.unlink(src)
+                            )
+                            try:
+                                await asyncio.wait_for(held.wait(), 3)
+                                opens = [
+                                    asyncio.create_task(open_readonly(client, other))
+                                    for _ in range(8)
+                                ]
+                                await asyncio.wait_for(wait_for_creates(traffic, 8), 3)
+                                release.set()
+                                await asyncio.wait_for(more_held.wait(), 3)
+                                await asyncio.wait_for(wait_for_creates(traffic, 9), 3)
+                                with self.assertRaises(TimeoutError) as expired:
+                                    await asyncio.wait_for(change, 3)
+                                self.assertFalse(
+                                    list(smb_frames(traffic, "request", 17))
+                                )
+                                release_more.set()
+                                await asyncio.gather(*opens, return_exceptions=True)
+                                await client.listdir()
+                                self.assertFalse(
+                                    list(smb_frames(traffic, "request", 17))
+                                )
+                                self.assertEqual(observer.stat(src).size, 0)
+                                self.assertNotIn(dst, observer.listdir())
+                                self.assertFalse(expired.exception.outcome_unknown)
+                            finally:
+                                release.set()
+                                release_more.set()
+                                await asyncio.gather(
+                                    change, *opens, return_exceptions=True
+                                )
+                                try:
+                                    await client.close()
+                                except SmbCloseError:
+                                    pass
+                                # A successful SET_INFO on this relay can only have
+                                # renamed our exclusively created source to this name.
+                                if mutation == "rename" and any(
+                                    smb_frames(traffic, "response", 17, success=True)
+                                ):
+                                    owned.paths.add(dst)
+                    finally:
+                        owned.remove(observer)
+
+    async def test_sent_unlink_with_delayed_set_info_response_is_uncertain(self):
+        path = unique_path()
+        owned = OwnedPaths()
+        with connect() as observer:
+            try:
+                with owned.opened(path, observer.open_file(path, "x")):
+                    pass
+                async with delay_reply(URL, command=17, hold=1) as (
+                    url,
+                    _,
+                    held,
+                    release,
+                ):
+                    client = await AsyncClient.connect(
+                        url,
+                        username=USERNAME,
+                        password=PASSWORD,
+                        operation_timeout=0.4,
+                    )
+                    try:
+                        with self.assertRaises(TimeoutError) as expired:
+                            await client.unlink(path)
+                        self.assertTrue(held.is_set())
+                        self.assertTrue(expired.exception.outcome_unknown)
+                    finally:
+                        release.set()
+                        with self.assertRaises(SmbCloseError):
+                            await client.close()
             finally:
                 owned.remove(observer)
 

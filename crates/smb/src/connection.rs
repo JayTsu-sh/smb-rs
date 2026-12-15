@@ -5,6 +5,7 @@ pub mod preauth_hash;
 mod registry;
 
 use crate::clock::TokioClock;
+use crate::command::CreateObjectSlot;
 use crate::compression;
 use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
@@ -36,7 +37,7 @@ use std::sync::Weak;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::select;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Represents an SMB connection.
 ///
@@ -656,6 +657,7 @@ struct ConnectionGeneration {
 struct ConnectionTasks {
     recovery: Option<tokio::task::JoinHandle<()>>,
     notifications: Vec<tokio::task::JoinHandle<()>>,
+    reauthentication: TaskTracker,
 }
 
 impl ConnectionCore {
@@ -670,11 +672,12 @@ impl ConnectionCore {
         &self,
         parent: crate::runtime::ObjectToken,
         kind: crate::runtime::ObjectKind,
+        slot: Option<CreateObjectSlot>,
     ) -> crate::Result<crate::runtime::ObjectToken> {
         let parent = self.resolve_dependency(parent, None, None).await?;
         self.generation_runtime()
             .ok_or_else(|| Error::InvalidState("Runtime is uninitialized".into()))?
-            .create_object(parent, kind)
+            .create_object(parent, kind, slot)
             .await
     }
 
@@ -885,6 +888,11 @@ impl ConnectionCore {
     }
 
     async fn close_recovery(&self) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reauthentication
+            .close();
         if let Some(driver) = self.recovery.get() {
             driver.close().await;
         }
@@ -898,7 +906,7 @@ impl ConnectionCore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let recovery = tasks.recovery.take();
             let notifications = std::mem::take(&mut tasks.notifications);
-            (recovery, notifications)
+            (recovery, notifications, tasks.reauthentication.clone())
         };
         if let Some(recovery) = tasks.0 {
             let _ = recovery.await;
@@ -906,6 +914,7 @@ impl ConnectionCore {
         for notification in tasks.1 {
             let _ = notification.await;
         }
+        tasks.2.wait().await;
     }
 
     async fn recover_sessions(&self) {
@@ -929,19 +938,44 @@ impl ConnectionCore {
         }
     }
 
-    pub(crate) async fn recover_session(&self, session_id: u64) -> crate::Result<()> {
-        let session = self
-            .registry
-            .recoverable_sessions()
-            .await
-            .into_iter()
-            .find(|session| session.session_id() == session_id)
-            .ok_or_else(|| Error::InvalidState("Session recovery context is unavailable".into()))?;
-        let (previous, replacement) = session.reauthenticate(session_id).await?;
-        self.registry
-            .replace_session(previous, replacement, Arc::downgrade(&session))
-            .await;
-        Ok(())
+    pub(crate) fn recover_session(
+        self: &Arc<Self>,
+        session_id: u64,
+    ) -> BoxFuture<'_, crate::Result<()>> {
+        Box::pin(async move {
+            let session = self
+                .registry
+                .recoverable_sessions()
+                .await
+                .into_iter()
+                .find(|session| session.session_id() == session_id)
+                .ok_or_else(|| {
+                    Error::InvalidState("Session recovery context is unavailable".into())
+                })?;
+            let permit = session.reserve_reauthentication()?;
+            let connection = self.clone();
+            // The request can stop waiting at its deadline. Keep the bounded
+            // recovery alive so it can publish a replacement or revoke the old session.
+            let recovery = {
+                let tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if tasks.reauthentication.is_closed() {
+                    return Err(Error::ConnectionClosed);
+                }
+                tasks.reauthentication.spawn(async move {
+                    let _permit = permit;
+                    let (previous, replacement) = session.reauthenticate(session_id).await?;
+                    connection
+                        .registry
+                        .replace_session(previous, replacement, Arc::downgrade(&session))
+                        .await;
+                    Ok(())
+                })
+            };
+            recovery.await?
+        })
     }
 
     /// Stamp an [`CommandRequest`] with connection-level header policy.

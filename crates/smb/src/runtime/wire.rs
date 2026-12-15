@@ -83,6 +83,28 @@ struct WirePipelineConfig {
 }
 
 impl WirePipeline {
+    #[cfg(all(test, feature = "sign_cmac_rustcrypto"))]
+    pub(crate) async fn with_test_signer(executor: BoundedCryptoExecutor, session_id: u64) -> Self {
+        let wire = Self {
+            crypto_executor: executor,
+            ..Self::default()
+        };
+        wire.sessions.write().await.insert(
+            session_id,
+            Arc::new(SessionAndChannel::new(
+                session_id,
+                Arc::new(RwLock::new(crate::session::SessionInfo::new(session_id))),
+            )),
+        );
+        wire.setup_signers.lock().await.insert(
+            session_id,
+            MessageSigner::new(
+                crate::crypto::make_signing_algo(SigningAlgorithmId::AesCmac, &[1; 16]).unwrap(),
+            ),
+        );
+        wire
+    }
+
     pub(crate) fn should_prepare_concurrently(&self, request: &CommandRequest) -> bool {
         let signed = matches!(
             request.security,
@@ -392,6 +414,7 @@ impl WirePipeline {
     pub async fn transform_outgoing_compound(
         &self,
         msgs: &mut [CommandRequest],
+        cancellation: CancellationToken,
     ) -> crate::Result<SendFrame> {
         if msgs.is_empty() {
             return Err(crate::Error::InvalidArgument(
@@ -474,7 +497,7 @@ impl WirePipeline {
             })?;
             let (signatures, signed_builder) = self
                 .crypto_executor
-                .execute(signing_bytes, move || {
+                .execute_with_cancellation(signing_bytes, Some(cancellation.clone()), move || {
                     let mut builder = builder;
                     let mut signatures = Vec::with_capacity(headers.len());
                     for (index, mut header) in headers.into_iter().enumerate() {
@@ -503,6 +526,9 @@ impl WirePipeline {
             builder.finish_unsigned()?;
         }
 
+        if cancellation.is_cancelled() {
+            return Err(crate::Error::Cancelled("compound preparation"));
+        }
         let session_id = msgs[0].message.header.session_id;
         self.protect_wire(builder.seal()?, should_encrypt, session_id)
             .await

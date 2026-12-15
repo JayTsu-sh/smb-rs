@@ -17,12 +17,16 @@ static GLOBAL_CRYPTO_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
 #[derive(Clone)]
 pub(crate) struct BoundedCryptoExecutor {
     permits: Arc<Semaphore>,
+    #[cfg(test)]
+    on_start: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for BoundedCryptoExecutor {
     fn default() -> Self {
         Self {
             permits: Arc::clone(&GLOBAL_CRYPTO_PERMITS),
+            #[cfg(test)]
+            on_start: None,
         }
     }
 }
@@ -39,7 +43,14 @@ impl BoundedCryptoExecutor {
     pub(crate) fn new(parallelism: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(parallelism.max(1))),
+            on_start: None,
         }
+    }
+
+    #[cfg(all(test, feature = "sign_cmac_rustcrypto"))]
+    pub(crate) fn with_start_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_start = Some(Arc::new(hook));
+        self
     }
 
     pub(crate) fn should_offload(&self, work_bytes: usize) -> bool {
@@ -99,6 +110,8 @@ impl BoundedCryptoExecutor {
             drop(permit);
             return Err(crate::Error::Cancelled("crypto preparation"));
         }
+        #[cfg(test)]
+        let on_start = self.on_start.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if cancellation
@@ -107,6 +120,10 @@ impl BoundedCryptoExecutor {
             {
                 Err(crate::Error::Cancelled("crypto preparation"))
             } else {
+                #[cfg(test)]
+                if let Some(on_start) = on_start {
+                    on_start();
+                }
                 Ok(job())
             }
         })

@@ -5,9 +5,10 @@ use smb_dtyp::binrw_util::prelude::FileTime;
 use smb_fscc::*;
 use smb_msg::*;
 
+use crate::clock::{RequestDeadline, within_request_deadline};
 use crate::{
     Error,
-    command::{CommandRequest, CommandResponse, ResponseOptions},
+    command::{CommandRequest, CommandResponse, CreateCleanup, ResponseOptions},
     connection::connection_info::ConnectionInfo,
     lease::OplockSlot,
     tree::TreeContext,
@@ -168,6 +169,18 @@ fn requested_oplock_level(create_args: &FileCreateArgs) -> OplockLevel {
     }
 }
 
+async fn complete_create<T>(
+    deadline: Option<&RequestDeadline>,
+    handoff: impl Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    within_request_deadline(deadline, handoff)
+        .await
+        .map_err(|error| match error {
+            Error::OperationTimeout(..) => Error::CreateHandleTimeout,
+            other => other,
+        })
+}
+
 fn validate_create_parent_epoch(
     captured: crate::runtime::ObjectToken,
     current: crate::runtime::ObjectToken,
@@ -194,7 +207,7 @@ impl Resource {
         conn_info: &Arc<ConnectionInfo>,
         share_type: ShareType,
         is_dfs: bool,
-    ) -> crate::Result<Resource> {
+    ) -> crate::Result<(Resource, CreateCleanup)> {
         let share_access = if share_type == ShareType::Disk {
             ShareAccessFlags::new()
                 .with_read(true)
@@ -270,7 +283,8 @@ impl Resource {
         msg.message.header.flags.set_dfs_operation(is_dfs);
         msg.guard_create = true;
 
-        let share = upstream.current_share_object().await?;
+        let deadline = create_args.request_deadline.as_ref();
+        let share = within_request_deadline(deadline, upstream.current_share_object()).await?;
         let mut options = ResponseOptions::new().with_allow_async(true);
         options.request_deadline = create_args.request_deadline.clone();
         let mut response = upstream
@@ -283,9 +297,11 @@ impl Resource {
             .await?
             .1;
 
-        validate_create_parent_epoch(share, upstream.current_share_object().await?)?;
-
-        let mut cleanup = std::mem::take(&mut response.create_cleanup);
+        let cleanup = std::mem::take(&mut response.create_cleanup);
+        validate_create_parent_epoch(
+            share,
+            complete_create(deadline, upstream.current_share_object()).await?,
+        )?;
         let response = response.message.content.to_create()?;
         tracing::debug!("Created file '{}', ({:?})", name, response.file_id);
 
@@ -295,12 +311,9 @@ impl Resource {
         let access = CreateContextResponseData::first_mxac(&response.create_contexts)
             .and_then(|r| r.maximal_access())
             .unwrap_or_else(|| {
-                    tracing::debug!(
-                        "No maximal access context found for file '{name}', using default (full access)."
-                    );
-                    FileAccessMask::from_bytes(u32::MAX.to_be_bytes())
-                }
-            );
+                tracing::debug!("No maximal access context for file '{name}', using full access");
+                FileAccessMask::from_bytes(u32::MAX.to_be_bytes())
+            });
 
         let durable_granted = if let Some(request) = create_args.durable_request {
             let response = CreateContextResponseData::first_dh2q(&response.create_contexts)
@@ -325,7 +338,11 @@ impl Resource {
         };
 
         // [`Resource::attach_lease_slot`] after this function returns.
-        let object = upstream.create_resource_object_for(share).await?;
+        let object = complete_create(
+            deadline,
+            upstream.create_resource_object_for(share, cleanup.object_slot()),
+        )
+        .await?;
         let oplock_slot = if matches!(
             response.oplock_level,
             OplockLevel::II | OplockLevel::Exclusive | OplockLevel::Batch
@@ -336,7 +353,11 @@ impl Resource {
                 upstream.clone(),
                 object,
             ));
-            upstream.register_oplock_slot(&slot).await;
+            complete_create(deadline, async {
+                upstream.register_oplock_slot(&slot).await;
+                Ok(())
+            })
+            .await?;
             Some(slot)
         } else {
             None
@@ -384,8 +405,7 @@ impl Resource {
                 }
             }
         };
-        cleanup.disarm();
-        Ok(resource)
+        Ok((resource, cleanup))
     }
 
     /// Borrow the underlying [`ResourceHandle`] regardless of resource
@@ -619,7 +639,7 @@ impl ResourceHandle {
                         "Share changed during durable reconnect".into(),
                     ));
                 }
-                let object = self.context.create_resource_object_for(share).await?;
+                let object = self.context.create_resource_object_for(share, None).await?;
                 crate::Result::Ok(Some(ResourceGeneration {
                     file_id: response.file_id,
                     object,
@@ -755,14 +775,24 @@ impl ResourceHandle {
         data: T,
         cls: SetInfoClass,
         additional_info: AdditionalInfo,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<()>
     where
         T: Into<SetInfoData>,
     {
-        let data = data
-            .into()
-            .to_req(cls, self.file_id().await?, additional_info);
-        let response = self.send_receive(data.into()).await?;
+        let file_id = within_request_deadline(request_deadline.as_ref(), self.file_id()).await?;
+        let data = data.into().to_req(cls, file_id, additional_info);
+        let mut options = ResponseOptions::new();
+        options.request_deadline = request_deadline;
+        let response = self
+            .context
+            .execute_for(
+                CommandRequest::new(data.into()),
+                options,
+                self.generation.load().object,
+            )
+            .await?
+            .1;
         response.message.content.to_setinfo()?;
         Ok(())
     }
@@ -957,10 +987,22 @@ impl ResourceHandle {
     where
         T: SetFileInfoValue,
     {
+        self.set_info_with_deadline(info, None).await
+    }
+
+    pub(crate) async fn set_info_with_deadline<T>(
+        &self,
+        info: T,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<()>
+    where
+        T: SetFileInfoValue,
+    {
         self.set_info_common(
             RawSetInfoData::from(info.into()),
             T::CLASS_ID.into(),
             Default::default(),
+            request_deadline,
         )
         .await
     }
@@ -978,6 +1020,7 @@ impl ResourceHandle {
             info,
             SetInfoClass::Security(Default::default()),
             additional_info,
+            None,
         )
         .await
     }
@@ -1019,17 +1062,6 @@ impl ResourceHandle {
         tracing::debug!("Closed");
 
         Ok(())
-    }
-
-    #[inline]
-    async fn send_receive(
-        &self,
-        msg: RequestContent,
-    ) -> crate::Result<crate::command::CommandResponse> {
-        self.ensure_current().await?;
-        self.context
-            .send_recv_for(msg, self.generation.load().object)
-            .await
     }
 
     #[inline]
@@ -1080,6 +1112,26 @@ mod tests {
     use super::{DurableOpenRequest, FileCreateArgs, ResourceGeneration, validate_durable_request};
     use crate::runtime::{GenerationId, ObjectEffect, ObjectKind, ObjectRegistry};
     use smb_dtyp::Guid;
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_create_timeout_releases_the_abandoned_handle() {
+        use super::{CreateCleanup, Error, RequestDeadline, complete_create};
+        use std::time::{Duration, Instant};
+
+        let (release, released) = tokio::sync::oneshot::channel();
+        let mut cleanup = CreateCleanup::default();
+        cleanup.arm(move |_, _| release.send(()).unwrap());
+        let deadline = RequestDeadline::new(Instant::now() + Duration::from_secs(1));
+        assert!(deadline.claim());
+        let result = complete_create::<()>(Some(&deadline), async move {
+            let _cleanup = cleanup;
+            std::future::pending().await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::CreateHandleTimeout)));
+        assert!(!result.unwrap_err().outcome_unknown());
+        released.await.unwrap();
+    }
 
     #[test]
     fn file_create_args_default_has_no_lease() {

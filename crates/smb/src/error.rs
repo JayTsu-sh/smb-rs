@@ -88,6 +88,11 @@ pub enum Error {
     #[error("Operation outcome is unknown after {0:?}")]
     NetworkOutcomeUnknown(NetworkFailure),
 
+    #[error(
+        "The server confirmed CREATE, but the local handle could not be delivered before the deadline"
+    )]
+    CreateHandleTimeout,
+
     #[error("The server invalidated the authenticated session")]
     SessionInvalidated,
 
@@ -273,6 +278,7 @@ impl Error {
         match self {
             Self::NetworkOutcomeUnknown(failure) => Some(*failure),
             Self::OperationTimeout(..)
+            | Self::CreateHandleTimeout
             | Self::SessionRecoveryWaitTimedOut
             | Self::ShareRecoveryWaitTimedOut
             | Self::ResourceRecoveryWaitTimedOut

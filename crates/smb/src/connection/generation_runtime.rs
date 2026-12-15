@@ -1,4 +1,5 @@
 use crate::clock::{Clock, TokioClock};
+use crate::command::CreateObjectSlot;
 use crate::command::{CommandRequest, CommandResponse, CommandSubmission, ResponseOptions};
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
@@ -34,9 +35,10 @@ impl GenerationRuntime {
         &self,
         parent: ObjectToken,
         kind: ObjectKind,
+        slot: Option<CreateObjectSlot>,
     ) -> Result<ObjectToken> {
         self.runtime
-            .create_object(parent, kind)
+            .create_object(parent, kind, slot)
             .await
             .map_err(|error| self.map_runtime_error(error))
     }
