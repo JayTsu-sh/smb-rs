@@ -93,10 +93,4 @@ If you discover a logic bug during refactoring, fix it in a **separate commit**.
 
 ## Feature Flags
 
-Threading models (mutually exclusive):
-- `async` (default) — tokio-based async
-- `multi_threaded` — std::thread sync
-- `single_threaded` — single-thread sync
-
-Crypto: `sign`, `encrypt`, `compress` (each with sub-features)
-Transport: `netbios-transport`
+Check [the smb crate manifest](crates/smb/Cargo.toml) for available features, defaults and required test features. The client uses Tokio. Select test targets according to their declared requirements.
