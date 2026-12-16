@@ -5,7 +5,7 @@ use super::reducer::{
 use crate::clock::MonotonicTime;
 use crate::error::NetworkFailure;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,6 +224,8 @@ pub(crate) struct GenerationState {
     admitted_operations: usize,
     retained_payload_bytes: u64,
     requests: HashMap<RequestKey, OwnedRequest>,
+    // Includes callers awaiting replies and tombstones awaiting late replies.
+    unresolved_wire: HashSet<RequestKey>,
     async_index: HashMap<u64, RequestKey>,
     deadlines: BinaryHeap<Reverse<DeadlineEntry>>,
     next_deadline_sequence: u64,
@@ -266,6 +268,7 @@ impl GenerationState {
             admitted_operations: 0,
             retained_payload_bytes: 0,
             requests: HashMap::new(),
+            unresolved_wire: HashSet::new(),
             async_index: HashMap::new(),
             deadlines: BinaryHeap::new(),
             next_deadline_sequence: 0,
@@ -410,7 +413,14 @@ impl GenerationState {
             RequestProgress::WriteProgress { bytes } => RequestEvent::WriteProgress { bytes },
             RequestProgress::WriteComplete => RequestEvent::WriteComplete,
         };
+        let already_committed = request.lifecycle.wire_committed();
         let effect = request.lifecycle.reduce(lifecycle_event);
+        if !already_committed
+            && request.lifecycle.wire_committed()
+            && request.lifecycle.caller_is_open()
+        {
+            self.unresolved_wire.insert(key);
+        }
         let write_completed = matches!(event, RequestProgress::WriteComplete);
         let effects = vec![OwnerEffect::Request { key, effect }];
         if write_completed {
@@ -633,6 +643,9 @@ impl GenerationState {
         }
 
         // Protocol bookkeeping deliberately precedes caller completion.
+        if !request.lifecycle.wire_committed() && request.lifecycle.caller_is_open() {
+            self.unresolved_wire.insert(key);
+        }
         request.lifecycle.observe_response_commitment();
         if request.payload_held {
             self.retained_payload_bytes -= request.payload_bytes;
@@ -759,6 +772,7 @@ impl GenerationState {
     }
 
     fn release_request_ownership(&mut self, key: RequestKey) {
+        self.unresolved_wire.remove(&key);
         self.release_payload(key);
         let Some(request) = self.requests.get_mut(&key) else {
             return;
@@ -867,15 +881,7 @@ impl GenerationState {
     }
 
     pub(crate) fn unresolved_wire_requests(&self) -> usize {
-        self.requests
-            .values()
-            .filter(|request| {
-                let lifecycle = &request.lifecycle;
-                lifecycle.wire_committed()
-                    && lifecycle.response() != ResponseProgress::Final
-                    && (lifecycle.caller_is_open() || lifecycle.is_tombstone())
-            })
-            .count()
+        self.unresolved_wire.len()
     }
 
     #[cfg(test)]
@@ -1468,6 +1474,78 @@ mod tests {
         assert_eq!(effects, vec![OwnerEffect::StaleDeadlineIgnored(key)]);
         assert!(!state.is_unhealthy());
         assert!(!state.request(key).is_some_and(RequestRecord::is_tombstone));
+    }
+
+    #[test]
+    fn unresolved_wire_requests_track_commitment_and_settlement() {
+        let mut state = GenerationState::new(
+            GENERATION,
+            40,
+            4,
+            4,
+            AdmissionLimits {
+                max_operations: 3,
+                ..LIMITS
+            },
+            DRAIN_TIMEOUT,
+        );
+        for _ in 0..32 {
+            let key = admit(&mut state, 0, 1);
+            state.reduce(OwnerEvent::Request {
+                key,
+                event: RequestProgress::WriteComplete,
+            });
+            assert_eq!(state.unresolved_wire_requests(), 1);
+            state.reduce(OwnerEvent::Response {
+                key,
+                event: ResponseEvent::Final,
+                credit_grant: 1,
+            });
+            assert_eq!(state.unresolved_wire_requests(), 0);
+        }
+
+        let sent = admit(&mut state, 0, 1);
+        let early_reply = admit(&mut state, 0, 1);
+        let unsent = admit(&mut state, 0, 1);
+        state.reduce(OwnerEvent::Request {
+            key: sent,
+            event: RequestProgress::WriteProgress { bytes: 1 },
+        });
+        state.reduce(OwnerEvent::Request {
+            key: sent,
+            event: RequestProgress::WriteComplete,
+        });
+        state.reduce(OwnerEvent::Response {
+            key: early_reply,
+            event: ResponseEvent::Pending { async_id: 7 },
+            credit_grant: 1,
+        });
+        state.reduce(OwnerEvent::Request {
+            key: early_reply,
+            event: RequestProgress::WriteComplete,
+        });
+        assert_eq!(state.unresolved_wire_requests(), 2);
+        state.close_unsent(&[]);
+        assert_eq!(
+            state.terminal_outcome(unsent),
+            Some(TerminalOutcome::GenerationClosed)
+        );
+        state.reduce(OwnerEvent::Cancel {
+            key: sent,
+            now: MonotonicTime::ZERO,
+        });
+        assert_eq!(state.unresolved_wire_requests(), 2);
+
+        for _ in 0..2 {
+            state.reduce(OwnerEvent::Response {
+                key: sent,
+                event: ResponseEvent::Final,
+                credit_grant: 1,
+            });
+        }
+        assert_eq!(state.unresolved_wire_requests(), 1);
+        state.reduce(OwnerEvent::Disconnect(None));
+        assert_eq!(state.unresolved_wire_requests(), 0);
     }
 
     #[test]

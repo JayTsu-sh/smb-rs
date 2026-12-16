@@ -1745,7 +1745,7 @@ async fn owner_task(
 
     let published_reason =
         publish_shutdown_reason(&shutdown_reason, fatal.as_ref(), close_request.is_some());
-    let terminal_error = fatal.clone().unwrap_or(published_reason);
+    let terminal_error = fatal.clone().unwrap_or_else(|| published_reason.clone());
     let unresolved_requests = authority.state.unresolved_wire_requests();
     admission_rx.close();
     operation_rx.close();
@@ -1833,21 +1833,20 @@ async fn owner_task(
         failed_tasks: usize::from(read_panicked) + write_failed + failed_preparations,
         failed_preparations,
     };
-    let cause = if let Some(error) = fatal {
-        // The one place every fatal path converges; without this line a transport-class exit
-        // is invisible to the caller, who only sees the next operation fail in recovery.
+    let cause = match published_reason {
+        RuntimeError::Closed if close_request.is_some() => GenerationExitCause::ExplicitClose,
+        RuntimeError::Closed => GenerationExitCause::HandlesDropped,
+        reason => GenerationExitCause::Transport(reason),
+    };
+    if let Some(error) = fatal {
         tracing::warn!(
             generation = ?config.generation,
+            ?cause,
             ?error,
             unresolved_requests = report.unresolved_requests,
-            "SMB connection generation exited on a transport fault"
+            "SMB connection encountered a fault during shutdown"
         );
-        GenerationExitCause::Transport(error)
-    } else if close_request.is_some() {
-        GenerationExitCause::ExplicitClose
-    } else {
-        GenerationExitCause::HandlesDropped
-    };
+    }
     if let Some(request) = close_request {
         let _ = request.reply.send(Ok(report));
     }
@@ -4076,12 +4075,12 @@ mod tests {
                 reply,
             })
             .unwrap();
-        control.fail_read_on(2, ErrorKind::ConnectionReset);
-        control.push_server_frame(create_error_response(ticket.key.message_id));
         assert_eq!(
             acknowledged.await.unwrap().unwrap_err(),
             RuntimeError::Closed
         );
+        control.fail_read_on(2, ErrorKind::ConnectionReset);
+        control.push_server_frame(create_error_response(ticket.key.message_id));
         assert_eq!(
             ticket.completion().await.unwrap_err(),
             RuntimeError::Terminal(TerminalOutcome::NetworkOutcomeUnknown(
@@ -4090,6 +4089,10 @@ mod tests {
         );
         report.await.unwrap().unwrap();
         assert_eq!(handle.shutdown_reason(), Some(RuntimeError::Closed));
+        assert_eq!(
+            handle.exited().await.cause,
+            GenerationExitCause::ExplicitClose
+        );
     }
 
     #[tokio::test]
