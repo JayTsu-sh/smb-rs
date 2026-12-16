@@ -973,11 +973,18 @@ impl RuntimeFile {
     }
 
     pub(crate) async fn flush(&self, deadline: Option<RequestDeadline>) -> crate::Result<()> {
-        if deadline.is_some() {
-            self.inner.flush_with_deadline(deadline).await
-        } else {
-            self.inner.flush().await.map_err(Error::IoError)
-        }
+        self.inner
+            .flush_with_deadline(deadline)
+            .await
+            .map_err(|error| match error {
+                error @ (Error::ReceivedErrorMessage(code, _)
+                | Error::UnexpectedMessageStatus(code))
+                    if code != Status::IoTimeout as u32 =>
+                {
+                    Error::IoError(std::io::Error::other(error))
+                }
+                error => error,
+            })
     }
 
     pub(crate) fn persistent_granted(&self) -> bool {

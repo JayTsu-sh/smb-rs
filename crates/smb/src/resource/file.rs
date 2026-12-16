@@ -213,12 +213,6 @@ impl File {
 
     /// Sends a flush request to the server to flush the file.
     #[tracing::instrument(level = "debug", skip_all, fields(name = %self.handle.name()))]
-    pub async fn flush(&self) -> std::io::Result<()> {
-        self.flush_with_deadline(None)
-            .await
-            .map_err(std::io::Error::other)
-    }
-
     pub(crate) async fn flush_with_deadline(
         &self,
         deadline: Option<RequestDeadline>,

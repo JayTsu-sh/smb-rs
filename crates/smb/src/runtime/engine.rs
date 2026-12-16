@@ -100,6 +100,8 @@ pub(crate) enum RuntimeError {
     Closed,
     #[error("generation runtime owner terminated")]
     OwnerTerminated,
+    #[error("a preparation worker failed in the connection generation")]
+    PreparationWorkerFailed,
     #[error("generation runtime admission lane is full")]
     AdmissionBackpressure,
     #[error("generation runtime control lane is full")]
@@ -1076,6 +1078,8 @@ async fn owner_task(
     let mut credit_bypasses = 0;
     let mut waiting_compound = None;
     let mut close_request = None;
+    let mut closing_started = false;
+    let mut close_timed_out = false;
     let mut fatal = None;
 
     loop {
@@ -1095,6 +1099,18 @@ async fn owner_task(
                 )
                 .await;
             }
+        }
+        if wire.failed_preparation_workers() > 0 {
+            fatal = Some(RuntimeError::PreparationWorkerFailed);
+            break;
+        }
+        if closing_started
+            && close_request
+                .as_ref()
+                .is_some_and(|request: &CloseRequest| clock.now() >= request.deadline)
+        {
+            close_timed_out = authority.state.unresolved_wire_requests() != 0;
+            break;
         }
         // Drain only transport reads that are already ready. This gives the
         // transform stage up to one portable CMAC lane set without waiting
@@ -1178,7 +1194,14 @@ async fn owner_task(
                 break;
             }
         }
-        if let Some(Some(prepared)) = preparations.next().now_or_never() {
+        if wire.failed_preparation_workers() > 0 {
+            fatal = Some(RuntimeError::PreparationWorkerFailed);
+            break;
+        }
+        if let Some(Some(prepared)) = preparations.next().now_or_never()
+            && close_request.is_none()
+            && wire.failed_preparation_workers() == 0
+        {
             for ready in preparation_order.complete(prepared.key, prepared) {
                 finish_prepared_operation(ready, &mut authority, &mut send_queue, &mut fatal);
             }
@@ -1194,24 +1217,29 @@ async fn owner_task(
                 );
             }
         }
+        if wire.failed_preparation_workers() > 0 {
+            fatal = Some(RuntimeError::PreparationWorkerFailed);
+        }
         // A compound may have let a later operation start preparation.
         // It can still expire while that preparation is in progress.
-        let compound_expired = waiting_compound
-            .as_ref()
-            .and_then(|command: &CompoundAdmission| command.deadline)
-            .is_some_and(|deadline| deadline <= clock.now());
-        if (compound_expired || preparation_order.is_empty())
-            && let Some(command) = waiting_compound.take()
-        {
-            waiting_compound = process_compound_admission(
-                command,
-                clock.now(),
-                &mut authority,
-                &mut send_queue,
-                &mut fatal,
-            );
-            if waiting_compound.is_none() {
-                credit_bypasses = 0;
+        if fatal.is_none() && close_request.is_none() {
+            let compound_expired = waiting_compound
+                .as_ref()
+                .and_then(|command: &CompoundAdmission| command.deadline)
+                .is_some_and(|deadline| deadline <= clock.now());
+            if (compound_expired || preparation_order.is_empty())
+                && let Some(command) = waiting_compound.take()
+            {
+                waiting_compound = process_compound_admission(
+                    command,
+                    clock.now(),
+                    &mut authority,
+                    &mut send_queue,
+                    &mut fatal,
+                );
+                if waiting_compound.is_none() {
+                    credit_bypasses = 0;
+                }
             }
         }
         for _ in 0..config.control_batch.max(1) {
@@ -1241,83 +1269,125 @@ async fn owner_task(
             }
         }
 
-        if let Ok(command) = admission_rx.try_recv() {
-            process_admission(
-                command,
-                &mut authority.state,
-                &mut authority.terminals,
-                &mut send_queue,
+        if close_request.is_some() && !closing_started {
+            closing_started = true;
+            admission_rx.close();
+            operation_rx.close();
+            compound_rx.close();
+            fail_waiting_admissions(&mut admission_rx, RuntimeError::Closed).await;
+            fail_waiting_operations(&mut operation_rx, RuntimeError::Closed).await;
+            fail_waiting_compounds(&mut compound_rx, RuntimeError::Closed).await;
+            for command in waiting_operations.drain(..) {
+                if let Some(terminal) = command.terminal {
+                    let _ = terminal.send(Err(RuntimeError::Closed));
+                }
+                let _ = command.acknowledge.send(Err(RuntimeError::Closed));
+            }
+            if let Some(command) = waiting_compound.take() {
+                let _ = command.acknowledge.send(Err(RuntimeError::Closed));
+            }
+            let active_members = active_write
+                .as_ref()
+                .and_then(|active| authority.frame_members.get(&active.key))
+                .map_or(&[][..], |members| members.as_ref());
+            let effects = authority.state.close_unsent(active_members);
+            apply_operation_effects(
+                &effects,
+                &mut authority.operation_pending,
+                &mut authority.preparation_cancellations,
             );
+            apply_owner_effects(effects, &mut authority.terminals);
+            send_queue.clear();
+            for cancellation in authority.frame_cancellations.values() {
+                // The writer aborts at zero bytes; a committed frame may finish.
+                cancellation.cancel();
+            }
         }
-        while waiting_operations.len() < OPERATION_LOOKAHEAD {
-            let Ok(command) = operation_rx.try_recv() else {
-                break;
-            };
-            waiting_operations.push_back(command);
+        if fatal.is_some() {
+            break;
         }
+        if close_request.is_none() {
+            if let Ok(command) = admission_rx.try_recv() {
+                process_admission(
+                    command,
+                    &mut authority.state,
+                    &mut authority.terminals,
+                    &mut send_queue,
+                );
+            }
+            while waiting_operations.len() < OPERATION_LOOKAHEAD {
+                let Ok(command) = operation_rx.try_recv() else {
+                    break;
+                };
+                waiting_operations.push_back(command);
+            }
 
-        // Expired followers must settle even after the head has used all of
-        // its bypass allowance. The queue stays bounded and preserves order.
-        let now = clock.now();
-        let mut index = 0;
-        while index < waiting_operations.len() {
-            if waiting_operations[index]
-                .deadline
-                .is_some_and(|deadline| deadline <= now)
+            // Expired followers must settle even after the head has used all of
+            // its bypass allowance. The queue stays bounded and preserves order.
+            let now = clock.now();
+            let mut index = 0;
+            while index < waiting_operations.len() {
+                if waiting_operations[index]
+                    .deadline
+                    .is_some_and(|deadline| deadline <= now)
+                    && let Some(command) = waiting_operations.remove(index)
+                {
+                    reject_expired_operation(command);
+                    if index == 0 && waiting_compound.is_none() {
+                        credit_bypasses = 0;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+
+            let mut index = 0;
+            while fatal.is_none()
                 && let Some(command) = waiting_operations.remove(index)
             {
-                reject_expired_operation(command);
-                if index == 0 && waiting_compound.is_none() {
+                let overtaking = index != 0 || waiting_compound.is_some();
+                if overtaking && credit_bypasses >= MAX_CREDIT_BYPASSES {
+                    waiting_operations.insert(index, command);
+                    break;
+                }
+                let cmac_batch_eligible = !preparations.is_empty()
+                    || !waiting_operations.is_empty()
+                    || !operation_rx.is_empty();
+                if let Some(command) = process_operation_admission(
+                    command,
+                    clock.now(),
+                    cmac_batch_eligible,
+                    &wire,
+                    &mut authority,
+                    &mut send_queue,
+                    &mut fatal,
+                    &mut preparations,
+                    &mut preparation_order,
+                )
+                .await
+                {
+                    waiting_operations.insert(index, command);
+                    index += 1;
+                } else if overtaking {
+                    credit_bypasses += 1;
+                } else {
                     credit_bypasses = 0;
                 }
-            } else {
-                index += 1;
             }
-        }
-
-        let mut index = 0;
-        while let Some(command) = waiting_operations.remove(index) {
-            let overtaking = index != 0 || waiting_compound.is_some();
-            if overtaking && credit_bypasses >= MAX_CREDIT_BYPASSES {
-                waiting_operations.insert(index, command);
-                break;
-            }
-            let cmac_batch_eligible = !preparations.is_empty()
-                || !waiting_operations.is_empty()
-                || !operation_rx.is_empty();
-            if let Some(command) = process_operation_admission(
-                command,
-                clock.now(),
-                cmac_batch_eligible,
-                &wire,
-                &mut authority,
-                &mut send_queue,
-                &mut fatal,
-                &mut preparations,
-                &mut preparation_order,
-            )
-            .await
+            if fatal.is_none()
+                && waiting_compound.is_none()
+                && waiting_operations.is_empty()
+                && preparation_order.is_empty()
+                && let Ok(command) = compound_rx.try_recv()
             {
-                waiting_operations.insert(index, command);
-                index += 1;
-            } else if overtaking {
-                credit_bypasses += 1;
-            } else {
-                credit_bypasses = 0;
+                waiting_compound = process_compound_admission(
+                    command,
+                    clock.now(),
+                    &mut authority,
+                    &mut send_queue,
+                    &mut fatal,
+                );
             }
-        }
-        if waiting_compound.is_none()
-            && waiting_operations.is_empty()
-            && preparation_order.is_empty()
-            && let Ok(command) = compound_rx.try_recv()
-        {
-            waiting_compound = process_compound_admission(
-                command,
-                clock.now(),
-                &mut authority,
-                &mut send_queue,
-                &mut fatal,
-            );
         }
         let now = clock.now();
         if authority
@@ -1330,16 +1400,29 @@ async fn owner_task(
                 fatal.get_or_insert(RuntimeError::Transport("generation-unhealthy"));
             }
         }
-        dispatch_next(
-            &mut write,
-            &mut active_write,
-            &mut authority,
-            &mut send_queue,
-            &wire,
-        );
-
-        if close_request.is_some() || fatal.is_some() {
+        if wire.failed_preparation_workers() > 0 {
+            fatal = Some(RuntimeError::PreparationWorkerFailed);
+        }
+        if fatal.is_some() {
             break;
+        }
+        if let Some(request) = &close_request {
+            let wire_pending = authority.state.unresolved_wire_requests() != 0
+                || active_write
+                    .as_ref()
+                    .is_some_and(|active| active.progressed.load(Ordering::Relaxed) != 0);
+            close_timed_out = wire_pending && now >= request.deadline;
+            if !wire_pending || close_timed_out {
+                break;
+            }
+        } else {
+            dispatch_next(
+                &mut write,
+                &mut active_write,
+                &mut authority,
+                &mut send_queue,
+                &wire,
+            );
         }
 
         let waiting_deadlines = waiting_operations
@@ -1354,6 +1437,7 @@ async fn owner_task(
             .into_iter()
             .chain(waiting_deadlines)
             .chain(waiting_compound_deadline)
+            .chain(close_request.as_ref().map(|request| request.deadline))
             .min();
         let deadline_sleep = async {
             match deadline {
@@ -1368,18 +1452,19 @@ async fn owner_task(
 
         tokio::select! {
             biased;
-            _ = close_overflow.cancelled() => {
+            _ = close_overflow.cancelled(), if close_request.is_none() => {
                 fatal = Some(RuntimeError::Transport("abandoned-create-close-backpressure"));
                 break;
             },
-            Some(result) = orphan_close_results.next(), if !orphan_close_results.is_empty() => {
+            Some(result) = orphan_close_results.next(), if close_request.is_none() && !orphan_close_results.is_empty() => {
                 if let Err(error) = result {
                     tracing::warn!(?error, "unable to confirm CLOSE for an abandoned CREATE");
                     fatal = Some(RuntimeError::Transport("abandoned-create-close"));
                     break;
                 }
             },
-            command = control_rx.recv() => match command {
+            command = control_rx.recv(),
+                if close_request.is_none() || !control_rx.is_closed() || !control_rx.is_empty() => match command {
                 Some(command) => {
                     let close = handle_control(command, &wire, &mut authority, &mut send_queue, &mut close_request).await;
                     if close {
@@ -1391,11 +1476,13 @@ async fn owner_task(
                         compound_rx.close();
                     }
                 }
-                None if admission_rx.is_closed() => break,
+                None if admission_rx.is_closed() && close_request.is_none() => break,
                 None => {}
             },
             inbound = inbound_preparations.next(), if !inbound_preparations.is_empty() => {
-                if let Some(inbound) = inbound {
+                if wire.failed_preparation_workers() > 0 {
+                    fatal = Some(RuntimeError::PreparationWorkerFailed);
+                } else if let Some(inbound) = inbound {
                     for ready in inbound_order.complete(inbound.sequence, inbound) {
                         if finish_prepared_inbound(
                             ready,
@@ -1585,7 +1672,7 @@ async fn owner_task(
                 }
             },
             Some(OrphanClose { operation, object, reply }) = orphan_close_rx.recv(),
-                if waiting_operations.len() < OPERATION_LOOKAHEAD
+                if close_request.is_none() && waiting_operations.len() < OPERATION_LOOKAHEAD
                     && orphan_close_results.len() < config.admission_capacity.max(1) => {
                 if let Some(object) = object.as_ref().and_then(|slot| slot.get()) {
                     let _ = authority.objects.complete_close(*object);
@@ -1629,8 +1716,12 @@ async fn owner_task(
             },
             prepared = preparations.next(), if !preparations.is_empty() => {
                 if let Some(prepared) = prepared {
-                    for ready in preparation_order.complete(prepared.key, prepared) {
-                        finish_prepared_operation(ready, &mut authority, &mut send_queue, &mut fatal);
+                    if wire.failed_preparation_workers() > 0 {
+                        fatal = Some(RuntimeError::PreparationWorkerFailed);
+                    } else if close_request.is_none() {
+                        for ready in preparation_order.complete(prepared.key, prepared) {
+                            finish_prepared_operation(ready, &mut authority, &mut send_queue, &mut fatal);
+                        }
                     }
                 }
             }
@@ -1652,12 +1743,15 @@ async fn owner_task(
         }
     }
 
-    let terminal_error =
+    let published_reason =
         publish_shutdown_reason(&shutdown_reason, fatal.as_ref(), close_request.is_some());
+    let terminal_error = fatal.clone().unwrap_or(published_reason);
+    let unresolved_requests = authority.state.unresolved_wire_requests();
     admission_rx.close();
     operation_rx.close();
     compound_rx.close();
     drop(read);
+    drop(write);
     inbound_cancellation.cancel();
     for (_, cancellation) in authority.preparation_cancellations.drain() {
         cancellation.cancel();
@@ -1733,15 +1827,13 @@ async fn owner_task(
     // already buffered in either ordered completion queue.
     let failed_preparations = wire.failed_preparation_workers();
     let report = CloseReport {
-        timed_out: write_timed_out || preparation_timed_out,
-        unresolved_requests: authority.state.unresolved_callers(),
+        timed_out: close_timed_out || write_timed_out || preparation_timed_out,
+        unresolved_requests,
         joined_tasks: usize::from(!read_panicked) + write_joined,
         failed_tasks: usize::from(read_panicked) + write_failed + failed_preparations,
         failed_preparations,
     };
-    let cause = if close_request.is_some() {
-        GenerationExitCause::ExplicitClose
-    } else if let Some(error) = fatal {
+    let cause = if let Some(error) = fatal {
         // The one place every fatal path converges; without this line a transport-class exit
         // is invisible to the caller, who only sees the next operation fail in recovery.
         tracing::warn!(
@@ -1751,6 +1843,8 @@ async fn owner_task(
             "SMB connection generation exited on a transport fault"
         );
         GenerationExitCause::Transport(error)
+    } else if close_request.is_some() {
+        GenerationExitCause::ExplicitClose
     } else {
         GenerationExitCause::HandlesDropped
     };
@@ -1948,9 +2042,15 @@ async fn process_operation_admission(
     if start_deadline.is_none() && !wire.should_prepare_concurrently(&outgoing) {
         let frame = match wire.transform_outgoing(outgoing).await {
             Ok(frame) => frame,
-            Err(_) => {
+            Err(error) => {
                 authority.state.reduce(OwnerEvent::PrepareFailed { key });
-                let error = RuntimeError::Wire("prepare-outgoing");
+                let error = if matches!(error, crate::Error::JoinError(_)) {
+                    let error = RuntimeError::PreparationWorkerFailed;
+                    *fatal = Some(error.clone());
+                    error
+                } else {
+                    RuntimeError::Wire("prepare-outgoing")
+                };
                 if let Some(terminal) = command.terminal {
                     let _ = terminal.send(Err(error.clone()));
                 }
@@ -3984,7 +4084,9 @@ mod tests {
         );
         assert_eq!(
             ticket.completion().await.unwrap_err(),
-            RuntimeError::Terminal(TerminalOutcome::OutcomeUnknown)
+            RuntimeError::Terminal(TerminalOutcome::NetworkOutcomeUnknown(
+                NetworkFailure::ConnectionLost
+            ))
         );
         report.await.unwrap().unwrap();
         assert_eq!(handle.shutdown_reason(), Some(RuntimeError::Closed));
@@ -4323,11 +4425,8 @@ mod tests {
             vec![Bytes::from_static(b"metapayload")]
         );
 
-        let report = handle
-            .close(clock.now().saturating_add(Duration::from_secs(1)))
-            .await
-            .unwrap();
-        assert!(!report.timed_out);
+        let report = close_at_deadline(&handle, &clock).await;
+        assert!(report.timed_out);
         assert_eq!(report.joined_tasks, 2);
         assert_eq!(report.failed_tasks, 0);
         assert_eq!(
@@ -4477,10 +4576,7 @@ mod tests {
                 NetworkFailure::TimedOut
             ))
         );
-        let report = handle
-            .close(deadline.saturating_add(Duration::from_secs(1)))
-            .await
-            .unwrap();
+        let report = close_at_deadline(&handle, &clock).await;
         assert_eq!(report.joined_tasks, 2);
     }
 
@@ -4501,10 +4597,7 @@ mod tests {
                 .expect("admission must not starve")
                 .unwrap();
         assert_eq!(ticket.key.message_id, 10);
-        let report = handle
-            .close(clock.now().saturating_add(Duration::from_secs(1)))
-            .await
-            .unwrap();
+        let report = close_at_deadline(&handle, &clock).await;
         assert_eq!(report.joined_tasks, 2);
     }
 
@@ -4580,6 +4673,85 @@ mod tests {
         shutdown.cancel();
         drop(command_tx);
         assert!(matches!(pump.await, Ok(PumpExit::Write)));
+    }
+
+    async fn close_at_deadline(handle: &RuntimeHandle, clock: &ManualClock) -> CloseReport {
+        let deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let mut close = std::pin::pin!(handle.close(deadline));
+        assert!(futures_util::poll!(&mut close).is_pending());
+        clock.advance_to(deadline).await.unwrap();
+        close.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_close_drains_sent_replies_until_its_deadline() {
+        for reply_arrives in [true, false] {
+            let (server, clock, handle, mut events) = test_runtime();
+            let ticket = handle
+                .submit_operation(echo_operation(), None)
+                .await
+                .unwrap();
+            wait_for_write(&mut events, ticket.key).await;
+            let deadline = clock.now().saturating_add(Duration::from_secs(5));
+            let mut close = std::pin::pin!(handle.close(deadline));
+            assert!(futures_util::poll!(&mut close).is_pending());
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle.shutdown_reason().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let rejected = handle.submit_operation(echo_operation(), None).await;
+            assert!(matches!(rejected, Err(RuntimeError::Closed)));
+            if reply_arrives {
+                server.push_server_frame(echo_response(ticket.key.message_id));
+                assert!(ticket.completion().await.is_ok());
+            } else {
+                clock.advance_to(deadline).await.unwrap();
+                assert!(matches!(
+                    ticket.completion().await,
+                    Err(RuntimeError::Terminal(
+                        TerminalOutcome::OutcomeUnknown
+                            | TerminalOutcome::NetworkOutcomeUnknown(NetworkFailure::TimedOut)
+                    ))
+                ));
+            }
+            let report = close.await.unwrap();
+            assert_eq!(report.timed_out, !reply_arrives);
+            assert_eq!(report.unresolved_requests, usize::from(!reply_arrives));
+            assert_eq!(server.captured_client_frames().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_close_keeps_reader_alive_for_a_cancelled_sent_request() {
+        let (server, clock, handle, mut events) = test_runtime();
+        let ticket = handle
+            .submit_operation(echo_operation(), None)
+            .await
+            .unwrap();
+        let key = ticket.key;
+        wait_for_write(&mut events, key).await;
+        handle.cancel(key, clock.now()).unwrap();
+        assert_eq!(
+            ticket.completion().await.unwrap_err(),
+            RuntimeError::Terminal(TerminalOutcome::OutcomeUnknown)
+        );
+        let mut close =
+            std::pin::pin!(handle.close(clock.now().saturating_add(Duration::from_secs(5))));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut close)
+                .await
+                .is_err()
+        );
+        server.push_server_frame(echo_response(key.message_id));
+        let report = tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!report.timed_out);
+        assert_eq!(report.unresolved_requests, 0);
     }
 
     #[tokio::test]
@@ -4751,10 +4923,7 @@ mod tests {
                 break;
             }
         }
-        let report = handle
-            .close(clock.now().saturating_add(Duration::from_secs(1)))
-            .await
-            .unwrap();
+        let report = close_at_deadline(&handle, &clock).await;
         assert_eq!(report.joined_tasks, 2);
     }
 
@@ -4971,11 +5140,8 @@ mod tests {
                 TerminalOutcome::NetworkOutcomeUnknown(NetworkFailure::TimedOut)
             ))
         ));
-        let report = handle
-            .close(clock.now().saturating_add(Duration::from_secs(1)))
-            .await
-            .unwrap();
-        assert_eq!(report.unresolved_requests, 0);
+        let report = close_at_deadline(&handle, &clock).await;
+        assert_eq!(report.unresolved_requests, 1);
     }
 
     #[tokio::test]
@@ -5070,6 +5236,8 @@ mod tests {
             .unwrap()
             .key;
         assert_eq!(second.message_id, 11);
+        wait_for_write(&mut events, second).await;
+        control.push_server_frame(session_setup_response(second.message_id));
         let report = handle
             .close(clock.now().saturating_add(Duration::from_secs(1)))
             .await
@@ -5410,9 +5578,102 @@ mod tests {
     }
 
     #[cfg(feature = "sign_cmac_rustcrypto")]
+    fn offloaded_signed_write() -> TypedOperation {
+        let payload = Bytes::from(vec![0; 65_535]);
+        let mut outgoing = CommandRequest::new(
+            smb_msg::WriteRequest::new(
+                0,
+                FileId::EMPTY,
+                smb_msg::WriteFlags::new(),
+                payload.len() as u32,
+            )
+            .into(),
+        )
+        .with_additional_data(payload)
+        .with_protection(Protection::SignWithChannel);
+        outgoing.message.header.session_id = 5;
+        outgoing.message.header.flags.set_signed(true);
+        TypedOperation::any_status(outgoing).with_request_deadline(Some(
+            crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(10)),
+        ))
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
     #[tokio::test]
     async fn close_joins_started_single_write_preparation() {
         close_while_preparing_single_write(false).await;
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn preparation_panic_retires_the_running_generation() {
+        let clock = Arc::new(ManualClock::new());
+        let executor = BoundedCryptoExecutor::new(1)
+            .with_start_hook(|| panic!("test signing worker panicked"));
+        let wire = Arc::new(WirePipeline::with_test_signer(executor, 5).await);
+        let (transport, server) = ScriptedTransport::new();
+        let (handle, _events) = start_generation_with_wire(transport, clock, config(), wire);
+        let operation = offloaded_signed_write();
+        assert!(handle.submit_operation(operation, None).await.is_err());
+        let exit = tokio::time::timeout(Duration::from_millis(250), handle.exited())
+            .await
+            .expect("worker panic must retire the generation");
+        assert_eq!(
+            exit.cause,
+            GenerationExitCause::Transport(RuntimeError::PreparationWorkerFailed)
+        );
+        assert_eq!(exit.report.failed_preparations, 1);
+        assert!(matches!(
+            handle.submit_operation(echo_operation(), None).await,
+            Err(RuntimeError::Closed)
+        ));
+        assert!(server.captured_client_frames().is_empty());
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn expired_request_does_not_hide_a_preparation_panic() {
+        let clock = Arc::new(ManualClock::new());
+        let started = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel();
+        let executor = BoundedCryptoExecutor::new(1).with_start_hook({
+            let started = started.clone();
+            let released = std::sync::Mutex::new(released);
+            move || {
+                started.notify_one();
+                if released.lock().unwrap().recv().is_ok() {
+                    panic!("test signing worker panicked after the caller timed out");
+                }
+            }
+        });
+        let wire = Arc::new(WirePipeline::with_test_signer(executor, 5).await);
+        let (transport, server) = ScriptedTransport::new();
+        let (handle, _events) =
+            start_generation_with_wire(transport, clock.clone(), config(), wire);
+        let deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let submitter = handle.clone();
+        let submission = tokio::spawn(async move {
+            submitter
+                .submit_operation(offloaded_signed_write(), Some(deadline))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        clock.advance_to(deadline).await.unwrap();
+        assert!(matches!(
+            submission.await.unwrap(),
+            Err(RuntimeError::Terminal(TerminalOutcome::TimedOut))
+        ));
+        release.send(()).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(1), handle.exited())
+            .await
+            .unwrap();
+        assert_eq!(
+            exit.cause,
+            GenerationExitCause::Transport(RuntimeError::PreparationWorkerFailed)
+        );
+        assert!(server.captured_client_frames().is_empty());
     }
 
     #[cfg(feature = "sign_cmac_rustcrypto")]
@@ -5440,23 +5701,7 @@ mod tests {
         let (transport, server) = ScriptedTransport::new();
         let (handle, _events) =
             start_generation_with_wire(transport, clock.clone(), config(), wire);
-        let payload = Bytes::from(vec![0; 65_535]);
-        let mut outgoing = CommandRequest::new(
-            smb_msg::WriteRequest::new(
-                0,
-                FileId::EMPTY,
-                smb_msg::WriteFlags::new(),
-                payload.len() as u32,
-            )
-            .into(),
-        )
-        .with_additional_data(payload)
-        .with_protection(Protection::SignWithChannel);
-        outgoing.message.header.session_id = 5;
-        outgoing.message.header.flags.set_signed(true);
-        let operation = TypedOperation::any_status(outgoing).with_request_deadline(Some(
-            crate::clock::RequestDeadline::new(Instant::now() + Duration::from_secs(10)),
-        ));
+        let operation = offloaded_signed_write();
         let submitter = handle.clone();
         let submission =
             tokio::spawn(async move { submitter.submit_operation(operation, None).await });
@@ -5662,6 +5907,9 @@ mod tests {
         .unwrap();
         assert_eq!(second.header.message_id, 11);
         assert_eq!(second.header.next_command, 0);
+        for submission in submissions {
+            control.push_server_frame(session_setup_response(submission.key.message_id));
+        }
         let report = handle
             .close(clock.now().saturating_add(Duration::from_secs(1)))
             .await

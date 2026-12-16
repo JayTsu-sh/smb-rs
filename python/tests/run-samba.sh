@@ -122,6 +122,8 @@ if [[ ${SMB_TEST_RUN_RUST_CREDIT_ROLLBACK:-0} == 1 ]]; then
     cargo test --locked -p smb --all-features --lib \
         domain::metadata::release_tests::parked_metadata_open_does_not_block_share_close \
         -- --ignored --exact
+    cargo test --locked -p smb --all-features --lib domain::flush_tests:: \
+        -- --ignored
 fi
 
 for interpreter in "$@"; do

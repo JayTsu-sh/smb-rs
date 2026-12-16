@@ -327,7 +327,9 @@ fn map_runtime_error_value(error: RuntimeError, timeout: std::time::Duration) ->
         RuntimeError::Closed | RuntimeError::Terminal(TerminalOutcome::GenerationClosed) => {
             Error::ConnectionClosed
         }
-        RuntimeError::OwnerTerminated => Error::RuntimeTerminated,
+        RuntimeError::OwnerTerminated | RuntimeError::PreparationWorkerFailed => {
+            Error::RuntimeTerminated
+        }
         other => Error::InvalidState(other.to_string()),
     }
 }

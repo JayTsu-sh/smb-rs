@@ -840,6 +840,45 @@ impl GenerationState {
         self.unhealthy
     }
 
+    pub(crate) fn close_unsent(&mut self, active_members: &[RequestKey]) -> Vec<OwnerEffect> {
+        let keys = self
+            .requests
+            .iter()
+            .filter(|(key, request)| {
+                request.lifecycle.caller_is_open()
+                    && !request.lifecycle.wire_committed()
+                    && !active_members.contains(key)
+            })
+            .map(|(&key, _)| key)
+            .collect::<Vec<_>>();
+        let mut effects = Vec::with_capacity(keys.len() * 2);
+        for key in keys {
+            if let Some(request) = self.requests.get_mut(&key) {
+                effects.push(OwnerEffect::Request {
+                    key,
+                    effect: request.lifecycle.reduce(RequestEvent::Disconnect(None)),
+                });
+            }
+            if self.rollback(key) {
+                effects.push(OwnerEffect::ReservationRolledBack(key));
+            }
+        }
+        effects
+    }
+
+    pub(crate) fn unresolved_wire_requests(&self) -> usize {
+        self.requests
+            .values()
+            .filter(|request| {
+                let lifecycle = &request.lifecycle;
+                lifecycle.wire_committed()
+                    && lifecycle.response() != ResponseProgress::Final
+                    && (lifecycle.caller_is_open() || lifecycle.is_tombstone())
+            })
+            .count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn unresolved_callers(&self) -> usize {
         self.requests
             .values()

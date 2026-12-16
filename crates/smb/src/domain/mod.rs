@@ -2,6 +2,8 @@
 
 mod batch;
 mod cursor;
+#[cfg(test)]
+mod flush_tests;
 mod metadata;
 mod operation;
 mod rpc;
