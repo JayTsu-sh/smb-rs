@@ -202,7 +202,10 @@ impl NativeClient {
         run(py, async {
             let dir = self
                 .share
-                .open_directory(&path, DirectoryOpenOptions::open_existing())
+                .open_directory(
+                    &path,
+                    DirectoryOpenOptions::open_existing().with_background_cleanup(),
+                )
                 .deadline(limit)
                 .await?;
             let entries = dir.collect_entries("*").deadline(limit).await;
@@ -233,7 +236,10 @@ impl NativeClient {
         run(py, async {
             let resource = self
                 .share
-                .open_metadata(&path, MetadataOpenOptions::default())
+                .open_metadata(
+                    &path,
+                    MetadataOpenOptions::default().with_background_cleanup(),
+                )
                 .deadline(limit)
                 .await?;
             let metadata = resource.opened_metadata();
@@ -334,7 +340,10 @@ impl NativeClient {
                 .share
                 .open_file(
                     &path,
-                    FileOpenOptions::open_existing().read(false).delete(true),
+                    FileOpenOptions::open_existing()
+                        .read(false)
+                        .delete(true)
+                        .with_background_cleanup(),
                 )
                 .deadline(limit)
                 .await

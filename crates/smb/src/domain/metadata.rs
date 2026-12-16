@@ -21,8 +21,16 @@ pub struct MetadataUpdate {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MetadataOpenOptions {
     write: bool,
+    background_cleanup: bool,
 }
 impl MetadataOpenOptions {
+    /// Keep CLOSE running if the caller stops waiting. Dropping the handle
+    /// also schedules cleanup.
+    pub const fn with_background_cleanup(mut self) -> Self {
+        self.background_cleanup = true;
+        self
+    }
+
     pub const fn write_attributes(mut self, write: bool) -> Self {
         self.write = write;
         self
@@ -50,6 +58,7 @@ impl Share {
                     .open_metadata_resource(
                         path.as_create_name(),
                         options.write,
+                        options.background_cleanup,
                         context.request_deadline,
                     )
                     .await?;

@@ -290,6 +290,7 @@ pub struct FileOpenOptions {
     mode: OpenMode,
     access: FileAccess,
     persistent_timeout_millis: Option<u32>,
+    background_cleanup: bool,
 }
 
 /// A validated server Previous Versions token.
@@ -388,7 +389,15 @@ impl FileOpenOptions {
                 write_attributes: false,
             },
             persistent_timeout_millis: None,
+            background_cleanup: false,
         }
+    }
+
+    /// For short-lived, non-durable handles, keep CLOSE running if the
+    /// caller stops waiting. Dropping the handle also schedules cleanup.
+    pub const fn with_background_cleanup(mut self) -> Self {
+        self.background_cleanup = true;
+        self
     }
 
     /// Controls the default `GENERIC_READ` access on an existing file.
@@ -441,6 +450,7 @@ impl FileOpenOptions {
 pub struct DirectoryOpenOptions {
     create: bool,
     access: DirectoryAccess,
+    background_cleanup: bool,
 }
 
 impl DirectoryOpenOptions {
@@ -456,6 +466,7 @@ impl DirectoryOpenOptions {
     pub const fn open_existing() -> Self {
         Self {
             create: false,
+            background_cleanup: false,
             access: DirectoryAccess {
                 delete: false,
                 write_attributes: false,
@@ -468,11 +479,19 @@ impl DirectoryOpenOptions {
     pub const fn create_new() -> Self {
         Self {
             create: true,
+            background_cleanup: false,
             access: DirectoryAccess {
                 delete: false,
                 write_attributes: false,
             },
         }
+    }
+
+    /// For short-lived handles, keep CLOSE running if the caller stops
+    /// waiting. Dropping the handle also schedules cleanup.
+    pub const fn with_background_cleanup(mut self) -> Self {
+        self.background_cleanup = true;
+        self
     }
 
     /// Also requests `DELETE`, which deleting or renaming the directory
@@ -851,6 +870,7 @@ impl Share {
                         options.mode,
                         options.access,
                         options.persistent_timeout_millis,
+                        options.background_cleanup,
                         context.request_deadline,
                     )
                     .await?;
@@ -917,6 +937,7 @@ impl Share {
                         path.as_create_name(),
                         options.create,
                         options.access,
+                        options.background_cleanup,
                         context.request_deadline,
                     )
                     .await?;

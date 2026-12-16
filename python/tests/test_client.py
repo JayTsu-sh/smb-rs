@@ -106,7 +106,14 @@ def exclusive_create_requests(traffic, candidates):
 
 @asynccontextmanager
 async def delay_reply(
-    url, *, command=9, hold=2, traffic=None, accepted=None, additional_holds=None
+    url,
+    *,
+    command=9,
+    hold=2,
+    traffic=None,
+    accepted=None,
+    additional_holds=None,
+    pause_response=None,
 ):
     """Forward Samba traffic intact, withholding selected successful replies."""
     upstream = urlsplit(url)
@@ -131,6 +138,8 @@ async def delay_reply(
             data = await reader.readexactly(int.from_bytes(header, "big"))
             if traffic is not None:
                 traffic.append(("response", data))
+            if pause_response is not None:
+                await pause_response(data)
             # SMB2 Command 9 is WRITE. Its Count follows the four-byte
             # prefix of WriteResponse after the 64-byte SMB header.
             if (
@@ -532,6 +541,144 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         for reply in smb_frames(traffic, "response", 5, success=True):
                             if reply[24:32] in requests:
                                 owned.paths.add(requests[reply[24:32]])
+            finally:
+                owned.remove(observer)
+
+    @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
+    async def test_temporary_handles_close_after_credit_starvation(self):
+        operations = (
+            ("stat", 16, 0),
+            ("listdir", 14, 0x80000006),  # STATUS_NO_MORE_FILES
+            ("rename", 17, 0),
+            ("rename_replace", 17, 0),
+            ("unlink", 17, 0),
+        )
+        for operation, command, status in operations:
+            with self.subTest(operation=operation):
+                await self._check_temporary_close(operation, command, status)
+
+    @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
+    async def test_unsettled_temporary_close_retires_connection(self):
+        await self._check_temporary_close("unlink", 17, 0, expect_disconnect=True)
+
+    async def _check_temporary_close(
+        self, operation, command, status, *, expect_disconnect=False
+    ):
+        owned = OwnedPaths()
+        src, dst, other = unique_path(), unique_path(), unique_path()
+        traffic, accepted = [], []
+        business_held, release_business = asyncio.Event(), asyncio.Event()
+
+        async def pause_response(data):
+            if (
+                data[:4] == b"\xfeSMB"
+                and int.from_bytes(data[12:14], "little") == command
+                and int.from_bytes(data[8:12], "little") == status
+                and not business_held.is_set()
+            ):
+                business_held.set()
+                await release_business.wait()
+
+        async def wait_for_creates(count):
+            while sum(1 for _ in smb_frames(traffic, "request", 5)) < count:
+                await asyncio.sleep(0.005)
+
+        async def open_readonly(client):
+            async with await client.open_file(other, "r"):
+                pass
+
+        with (
+            ThreadPoolExecutor(max_workers=9) as executor,
+            patch.object(client_module, "_EXECUTOR", executor),
+            connect(LOW_CREDITS_URL) as observer,
+        ):
+            try:
+                for path in (
+                    src,
+                    other,
+                    *((dst,) if operation == "rename_replace" else ()),
+                ):
+                    with owned.opened(path, observer.open_file(path, "x")):
+                        pass
+                async with delay_reply(
+                    LOW_CREDITS_URL,
+                    command=5,
+                    hold=2,
+                    traffic=traffic,
+                    accepted=accepted,
+                    pause_response=pause_response,
+                ) as (url, _, opens_held, release_opens):
+                    client = await AsyncClient.connect(
+                        url, username=USERNAME, password=PASSWORD, operation_timeout=1
+                    )
+                    if operation in ("rename", "rename_replace"):
+                        call = client.rename(
+                            src, dst, replace=operation == "rename_replace"
+                        )
+                    elif operation == "listdir":
+                        call = client.listdir()
+                    else:
+                        call = getattr(client, operation)(src)
+                    target = asyncio.create_task(call)
+                    opens = []
+                    try:
+                        await asyncio.wait_for(business_held.wait(), 3)
+                        # The blockers must keep their credit reservations beyond the target timeout.
+                        client._client._timeout = 20 if expect_disconnect else 4
+                        file_id = next(
+                            smb_frames(traffic, "response", 5, success=True)
+                        )[128:144]
+                        self.assertEqual(len(file_id), 16)
+                        if operation == "rename":
+                            # SET_INFO has already succeeded on the server.
+                            owned.renamed(src, dst)
+                        opens = [
+                            asyncio.create_task(open_readonly(client)) for _ in range(8)
+                        ]
+                        await asyncio.wait_for(wait_for_creates(8), 3)
+                        release_business.set()
+                        await asyncio.wait_for(opens_held.wait(), 3)
+                        await asyncio.wait_for(wait_for_creates(9), 3)
+                        with self.assertRaises(SmbError) as expired:
+                            await asyncio.wait_for(target, 3)
+                        if operation in ("rename", "rename_replace"):
+                            self.assertTrue(expired.exception.operation_completed)
+                        if operation == "unlink":
+                            self.assertTrue(expired.exception.outcome_unknown)
+                        self.assertFalse(
+                            any(
+                                data[72:88] == file_id
+                                for data in smb_frames(traffic, "request", 6)
+                            )
+                        )
+                        if expect_disconnect:
+                            retired, _ = await asyncio.wait(accepted, timeout=12)
+                            self.assertTrue(
+                                retired,
+                                "cleanup expired with the connection still open",
+                            )
+                            return
+                        release_opens.set()
+                        await asyncio.gather(*opens, return_exceptions=True)
+                        await asyncio.wait_for(
+                            wait_for_successful_close(traffic, file_id), 2
+                        )
+                        self.assertIn(other, await client.listdir())
+                        self.assertEqual(len(accepted), 1)
+                        if operation == "unlink":
+                            self.assertNotIn(src, observer.listdir())
+                        if operation in ("rename", "rename_replace"):
+                            self.assertNotIn(src, observer.listdir())
+                            self.assertIn(dst, observer.listdir())
+                    finally:
+                        release_business.set()
+                        release_opens.set()
+                        await asyncio.gather(target, *opens, return_exceptions=True)
+                        try:
+                            await client.close()
+                        except SmbCloseError:
+                            if operation != "unlink":
+                                raise
             finally:
                 owned.remove(observer)
 

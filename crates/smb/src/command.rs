@@ -157,12 +157,30 @@ impl CreateCleanup {
         self.close = None;
     }
 
-    pub(crate) async fn release(mut self) -> crate::Result<()> {
-        let Some(close) = self.close.take() else {
+    pub(crate) fn route_release(
+        self,
+        submit: impl FnOnce(Self, Option<CreateReleaseReply>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            close: Some(Box::new(move |_, reply| submit(self, reply))),
+            object: None,
+        }
+    }
+
+    pub(crate) fn submit(mut self, reply: Option<CreateReleaseReply>) {
+        if let Some(close) = self.close.take() {
+            close(self.object.take(), reply);
+        } else if let Some(reply) = reply {
+            let _ = reply.send(Ok(()));
+        }
+    }
+
+    pub(crate) async fn release(self) -> crate::Result<()> {
+        if self.close.is_none() {
             return Ok(());
-        };
+        }
         let (reply, result) = oneshot::channel();
-        close(self.object.take(), Some(reply));
+        self.submit(Some(reply));
         result.await.map_err(|_| crate::Error::OutcomeUnknown)?
     }
 }

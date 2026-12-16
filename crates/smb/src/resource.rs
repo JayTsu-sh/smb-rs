@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, PoisonError, atomic::AtomicBool};
 
 use smb_dtyp::SecurityDescriptor;
 use smb_dtyp::binrw_util::prelude::FileTime;
@@ -376,11 +376,11 @@ impl Resource {
         let handle = ResourceHandle {
             name: name.to_string(),
             context: upstream.clone(),
-            generation: arc_swap::ArcSwap::from_pointee(ResourceGeneration {
-                file_id: response.file_id,
+            generation: arc_swap::ArcSwap::from_pointee(ResourceGeneration::new(
+                response.file_id,
                 object,
                 share,
-            }),
+            )),
             open: AtomicBool::new(true),
             recovery: tokio::sync::Mutex::new(()),
             access,
@@ -451,9 +451,23 @@ struct ResourceGeneration {
     file_id: FileId,
     object: crate::runtime::ObjectToken,
     share: crate::runtime::ObjectToken,
+    retained_close: Mutex<Option<CreateCleanup>>,
 }
 
 impl ResourceGeneration {
+    fn new(
+        file_id: FileId,
+        object: crate::runtime::ObjectToken,
+        share: crate::runtime::ObjectToken,
+    ) -> Self {
+        Self {
+            file_id,
+            object,
+            share,
+            retained_close: Mutex::new(None),
+        }
+    }
+
     fn belongs_to(&self, share: crate::runtime::ObjectToken) -> bool {
         self.share == share
     }
@@ -541,6 +555,15 @@ pub struct ResourceHandle {
 }
 
 impl ResourceHandle {
+    pub(crate) fn retain_close(&self, cleanup: CreateCleanup) {
+        *self
+            .generation
+            .load()
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cleanup);
+    }
+
     /// Returns the name of the resource.
     pub fn name(&self) -> &str {
         &self.name
@@ -640,11 +663,11 @@ impl ResourceHandle {
                     ));
                 }
                 let object = self.context.create_resource_object_for(share, None).await?;
-                crate::Result::Ok(Some(ResourceGeneration {
-                    file_id: response.file_id,
+                crate::Result::Ok(Some(ResourceGeneration::new(
+                    response.file_id,
                     object,
                     share,
-                }))
+                )))
             };
             match crate::session::recovery_attempt::run_bounded_attempt(
                 clock.clone(),
@@ -1056,6 +1079,15 @@ impl ResourceHandle {
         }
 
         let generation = self.generation.load_full();
+        let retained = generation
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(cleanup) = retained {
+            // Submission transfers ownership before the caller can stop waiting.
+            return cleanup.release().await;
+        }
         tracing::debug!(file_id = ?generation.file_id, "Closing handle");
         Self::send_close(generation.file_id, &self.context, generation.object).await?;
 
@@ -1102,7 +1134,16 @@ impl Drop for ResourceHandle {
             return;
         }
 
-        tracing::debug!("Dropped an open resource; wire cleanup requires explicit async close");
+        if self
+            .generation
+            .load()
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            tracing::debug!("Dropped an open resource; wire cleanup requires explicit async close");
+        }
     }
 }
 
@@ -1163,11 +1204,7 @@ mod tests {
             .unwrap();
         let share = objects.create_child(session, ObjectKind::Share).unwrap();
         let object = objects.create_child(share, ObjectKind::Resource).unwrap();
-        let resource = ResourceGeneration {
-            file_id: Default::default(),
-            object,
-            share,
-        };
+        let resource = ResourceGeneration::new(Default::default(), object, share);
 
         objects.begin_recovery(session).unwrap();
         let ObjectEffect::ReplacementPublished {

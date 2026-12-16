@@ -230,19 +230,31 @@ impl ResourceGuard {
             .ok_or_else(|| Error::InvalidState("guarded resource was already closed".to_string()))
     }
 
-    fn into_resource(mut self) -> crate::Result<ProtocolResource> {
-        if self
-            .release
-            .as_ref()
-            .is_some_and(|release| release.slot.semaphore().is_closed())
-        {
+    fn into_resource(mut self, background_cleanup: bool) -> crate::Result<ProtocolResource> {
+        let Some(release) = self.release.take() else {
+            return Err(Error::InvalidState(
+                "guarded resource was already closed".into(),
+            ));
+        };
+        if release.slot.semaphore().is_closed() {
             return Err(Error::ConnectionClosed);
         }
-        self.cleanup.disarm();
-        self.release.take();
-        self.resource
+        let resource = self
+            .resource
             .take()
-            .ok_or_else(|| Error::InvalidState("guarded resource was already closed".to_string()))
+            .ok_or_else(|| Error::InvalidState("guarded resource was already closed".into()))?;
+        if background_cleanup {
+            let handle = resource
+                .handle()
+                .ok_or_else(|| Error::InvalidState("guarded resource has no handle".into()))?;
+            let cleanup = std::mem::take(&mut self.cleanup).route_release(move |cleanup, reply| {
+                release.submit(cleanup, reply);
+            });
+            handle.retain_close(cleanup);
+        } else {
+            self.cleanup.disarm();
+        }
+        Ok(resource)
     }
 
     async fn close(mut self) -> crate::Result<()> {
@@ -250,18 +262,15 @@ impl ResourceGuard {
             return Ok(());
         };
         let (reply, result) = oneshot::channel();
-        match release.submit(std::mem::take(&mut self.cleanup), Some(reply)) {
-            Ok(()) => result.await.map_err(|_| Error::RuntimeTerminated)?,
-            Err(cleanup) => cleanup.release().await,
-        }
+        release.submit(std::mem::take(&mut self.cleanup), Some(reply));
+        result.await.map_err(|_| Error::RuntimeTerminated)?
     }
 }
 
 impl Drop for ResourceGuard {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
-            // If the share is closing, the armed ticket falls back to its original generation.
-            let _ = release.submit(std::mem::take(&mut self.cleanup), None);
+            release.submit(std::mem::take(&mut self.cleanup), None);
         }
     }
 }
@@ -272,18 +281,16 @@ struct ReleaseReservation {
 }
 
 impl ReleaseReservation {
-    fn submit(
-        self,
-        cleanup: CreateCleanup,
-        reply: Option<oneshot::Sender<crate::Result<()>>>,
-    ) -> Result<(), CreateCleanup> {
-        self.sender
-            .send(ResourceRelease {
-                cleanup,
-                reply,
-                slot: self.slot,
-            })
-            .map_err(|error| error.0.cleanup)
+    fn submit(self, cleanup: CreateCleanup, reply: Option<oneshot::Sender<crate::Result<()>>>) {
+        if let Err(error) = self.sender.send(ResourceRelease {
+            cleanup,
+            reply,
+            slot: self.slot,
+        }) {
+            // The share worker has stopped. The ticket still targets its original generation.
+            let ResourceRelease { cleanup, reply, .. } = error.0;
+            cleanup.submit(reply);
+        }
     }
 }
 
@@ -398,6 +405,30 @@ pub(crate) struct RuntimeMetadata {
 }
 
 impl RuntimeShare {
+    async fn create_resource(
+        &self,
+        path: &str,
+        args: &FileCreateArgs,
+        background_cleanup: bool,
+    ) -> crate::Result<ProtocolResource> {
+        if !background_cleanup {
+            return self.inner.create(path, args).await;
+        }
+        self.create_guarded_resource(path, args)
+            .await?
+            .into_resource(true)
+    }
+
+    async fn create_guarded_resource(
+        &self,
+        path: &str,
+        args: &FileCreateArgs,
+    ) -> crate::Result<ResourceGuard> {
+        let release = self.resource_cleanup.reserve().await?;
+        let resource = self.inner.create_guarded(path, args).await?;
+        Ok(ResourceGuard::new(resource, release))
+    }
+
     pub(crate) fn object_identity(&self) -> (u64, u64, u64) {
         self.inner.object_token().identity()
     }
@@ -421,6 +452,7 @@ impl RuntimeShare {
         &self,
         path: &str,
         write_attributes: bool,
+        background_cleanup: bool,
         request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeResource> {
         let access = FileAccessMask::new()
@@ -431,14 +463,14 @@ impl RuntimeShare {
             options: CreateOptions::new().with_open_reparse_point(true),
             ..FileCreateArgs::make_open_existing(access)
         };
-        let release = self.resource_cleanup.reserve().await?;
-        let resource = self.inner.create_guarded(path, &args).await?;
-        let guard = ResourceGuard::new(resource, release);
+        let guard = self.create_guarded_resource(path, &args).await?;
         if let Err(error) = metadata::reject_reparse(guard.handle()?).await {
             let _ = guard.close().await;
             return Err(error);
         }
-        guard.into_resource().map(RuntimeResource::from)
+        guard
+            .into_resource(background_cleanup)
+            .map(RuntimeResource::from)
     }
 
     pub(crate) async fn open_security_resource(
@@ -514,18 +546,27 @@ impl RuntimeShare {
         mode: OpenMode,
         access: FileAccess,
         persistent_timeout_millis: Option<u32>,
+        background_cleanup: bool,
         request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeFile> {
         let mut args = file_create_args(mode, access);
         args.request_deadline = request_deadline;
         args.options.set_non_directory_file(true);
         if let Some(timeout) = persistent_timeout_millis {
+            if background_cleanup {
+                return Err(Error::InvalidArgument(
+                    "background cleanup requires a non-durable file".into(),
+                ));
+            }
             args = args.with_durable(crate::resource::DurableOpenRequest::persistent(
                 timeout,
                 smb_dtyp::Guid::generate(),
             ));
         }
-        match self.inner.create(path, &args).await? {
+        match self
+            .create_resource(path, &args, background_cleanup)
+            .await?
+        {
             ProtocolResource::File(file) => Ok(RuntimeFile { inner: file }),
             _ => Err(Error::InvalidState(
                 "server returned a non-file resource".into(),
@@ -556,11 +597,15 @@ impl RuntimeShare {
         path: &str,
         create: bool,
         access: DirectoryAccess,
+        background_cleanup: bool,
         request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeDirectory> {
         let mut args = directory_create_args(create, access);
         args.request_deadline = request_deadline;
-        match self.inner.create(path, &args).await? {
+        match self
+            .create_resource(path, &args, background_cleanup)
+            .await?
+        {
             ProtocolResource::Directory(directory) => Ok(RuntimeDirectory {
                 inner: Arc::new(directory),
             }),
@@ -1475,7 +1520,7 @@ mod release_tests {
         let mut ticket = CreateCleanup::default();
         let (started, worker_started) = oneshot::channel();
         ticket.arm(move |_, reply| started.send(reply.unwrap()).unwrap());
-        submitted.submit(ticket, None).unwrap();
+        submitted.submit(ticket, None);
 
         let reply = worker_started.await.unwrap();
         let mut shutdown = std::pin::pin!(cleanup.close_and_wait());
