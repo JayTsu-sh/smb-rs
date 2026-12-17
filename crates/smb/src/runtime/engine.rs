@@ -834,6 +834,30 @@ impl ActiveWrite {
         self.reported = progressed;
         bytes
     }
+
+    async fn report_progress(
+        &mut self,
+        clock: &dyn Clock,
+        authority: &mut RequestAuthority,
+        event_tx: &mpsc::Sender<RuntimeEvent>,
+        emit_events: bool,
+        fatal: &mut Option<RuntimeError>,
+    ) -> bool {
+        let bytes = self.take_progress();
+        bytes > 0
+            && process_io(
+                IoEvent::WriteProgress {
+                    key: self.key,
+                    bytes,
+                },
+                clock.now(),
+                authority,
+                event_tx,
+                emit_events,
+                fatal,
+            )
+            .await
+    }
 }
 
 fn read_step(
@@ -1084,21 +1108,15 @@ async fn owner_task(
 
     loop {
         if let Some(active) = active_write.as_mut() {
-            let bytes = active.take_progress();
-            if bytes > 0 {
-                process_io(
-                    IoEvent::WriteProgress {
-                        key: active.key,
-                        bytes,
-                    },
-                    clock.now(),
+            active
+                .report_progress(
+                    clock.as_ref(),
                     &mut authority,
                     &event_tx,
                     config.emit_events,
                     &mut fatal,
                 )
                 .await;
-            }
         }
         if wire.failed_preparation_workers() > 0 {
             fatal = Some(RuntimeError::PreparationWorkerFailed);
@@ -1544,24 +1562,17 @@ async fn owner_task(
                     .as_mut()
                     .await
             }, if active_write.is_some() => {
-                let active = active_write
+                let mut active = active_write
                     .take()
                     .expect("completed active write must exist");
                 let key = active.key;
-                let unreported = active
-                    .progressed
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(active.reported);
-                if unreported > 0 {
-                    process_io(
-                        IoEvent::WriteProgress { key, bytes: unreported },
-                        clock.now(),
-                        &mut authority,
-                        &event_tx,
-                        config.emit_events,
-                        &mut fatal,
-                    ).await;
-                }
+                active.report_progress(
+                    clock.as_ref(),
+                    &mut authority,
+                    &event_tx,
+                    config.emit_events,
+                    &mut fatal,
+                ).await;
                 match completion {
                     Ok(step) => {
                         write = Some(step.transport);
@@ -1604,7 +1615,7 @@ async fn owner_task(
                                 ).await;
                             }
                             WriteStepResult::Sent { bytes, result } => {
-                                debug_assert_eq!(bytes, active.reported + unreported);
+                                debug_assert_eq!(bytes, active.reported);
                                 match result {
                                     Ok(()) => {
                                         process_io(
@@ -1652,16 +1663,13 @@ async fn owner_task(
                 let active = active_write
                     .as_mut()
                     .expect("notified active write must exist");
-                let bytes = active.take_progress();
-                if bytes > 0
-                    && process_io(
-                        IoEvent::WriteProgress { key: active.key, bytes },
-                        clock.now(),
-                        &mut authority,
-                        &event_tx,
-                        config.emit_events,
-                        &mut fatal,
-                    ).await
+                if active.report_progress(
+                    clock.as_ref(),
+                    &mut authority,
+                    &event_tx,
+                    config.emit_events,
+                    &mut fatal,
+                ).await
                 {
                     let _ = publish_shutdown_reason(&shutdown_reason, fatal.as_ref(), close_request.is_some());
                 admission_rx.close();
@@ -1747,21 +1755,15 @@ async fn owner_task(
     }
 
     if let Some(active) = active_write.as_mut() {
-        let bytes = active.take_progress();
-        if bytes > 0 {
-            process_io(
-                IoEvent::WriteProgress {
-                    key: active.key,
-                    bytes,
-                },
-                clock.now(),
+        active
+            .report_progress(
+                clock.as_ref(),
                 &mut authority,
                 &event_tx,
                 config.emit_events,
                 &mut fatal,
             )
             .await;
-        }
     }
     let published_reason =
         publish_shutdown_reason(&shutdown_reason, fatal.as_ref(), close_request.is_some());
@@ -3380,6 +3382,8 @@ mod tests {
     use std::net::SocketAddr;
     use std::ops::Range;
     use tokio::sync::Notify;
+    use tokio::task::yield_now;
+    use tokio::time::timeout;
 
     const SMB2_HEADER_SIZE: usize = 64;
     const SMB2_STATUS_RANGE: Range<usize> = 8..12;
@@ -4347,14 +4351,22 @@ mod tests {
     }
 
     async fn wait_for_write(events: &mut RuntimeEvents, expected: RequestKey) {
-        loop {
-            if matches!(
-                events.recv().await,
-                Some(RuntimeEvent::WriteComplete { key }) if key == expected
-            ) {
+        while let Some(event) = events.recv().await {
+            if matches!(event, RuntimeEvent::WriteComplete { key } if key == expected) {
                 return;
             }
         }
+        panic!("event channel closed while waiting for WriteComplete for {expected:?}");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "event channel closed while waiting for WriteComplete")]
+    async fn wait_for_write_fails_immediately_when_events_close() {
+        let (sender, receiver) = mpsc::channel(1);
+        drop(sender);
+        let mut events = RuntimeEvents { receiver };
+        let key = RequestKey::new(GenerationId::new(1), 10);
+        let _ = wait_for_write(&mut events, key).now_or_never();
     }
 
     fn test_runtime() -> (
@@ -4728,6 +4740,16 @@ mod tests {
         close.await.unwrap()
     }
 
+    async fn wait_for_shutdown_start(handle: &RuntimeHandle) {
+        timeout(Duration::from_secs(1), async {
+            while handle.shutdown_reason().is_none() {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("the owner must publish the shutdown reason");
+    }
+
     #[tokio::test]
     async fn explicit_close_drains_sent_replies_until_its_deadline() {
         for reply_arrives in [true, false] {
@@ -4740,13 +4762,7 @@ mod tests {
             let deadline = clock.now().saturating_add(Duration::from_secs(5));
             let mut close = std::pin::pin!(handle.close(deadline));
             assert!(futures_util::poll!(&mut close).is_pending());
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while handle.shutdown_reason().is_none() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_for_shutdown_start(&handle).await;
             let rejected = handle.submit_operation(echo_operation(), None).await;
             assert!(matches!(rejected, Err(RuntimeError::Closed)));
             if reply_arrives {
@@ -4771,83 +4787,81 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_close_settles_retained_close_result() {
-        for reply_arrives in [true, false] {
-            let (server, clock, handle, mut events) = test_runtime();
-            let session = handle
-                .create_object(handle.connection_object(), ObjectKind::Session, None)
-                .await
-                .unwrap();
-            let share = handle
-                .create_object(session, ObjectKind::Share, None)
-                .await
-                .unwrap();
-            let mut request = create_operation().into_outgoing();
-            request.guard_create = true;
-            request.message.header.session_id = 5;
-            request.message.header.tree_id = 3.into();
-            let create = handle
-                .submit_operation(
-                    TypedOperation::any_status(request).with_dependency(share),
-                    None,
+        for (scenario, reply_arrives) in [("successful reply", true), ("deadline expiry", false)] {
+            assert!(
+                timeout(
+                    Duration::from_secs(5),
+                    check_retained_close_result(reply_arrives)
                 )
                 .await
-                .unwrap();
-            let create_key = create.key;
-            wait_for_write(&mut events, create_key).await;
-            server.push_server_frame(handle_response(
-                create_key.message_id,
-                smb_msg::Command::Create,
-                89,
-            ));
-            let opened = create.completion().await.unwrap();
-            let (reply, settlement) = oneshot::channel();
-            opened.response.create_cleanup.submit(Some(reply));
-            let close_key = RequestKey::new(create_key.generation, create_key.message_id + 1);
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                wait_for_write(&mut events, close_key),
-            )
-            .await
-            .expect("cleanup CLOSE must reach the transport");
-
-            let deadline = clock.now().saturating_add(Duration::from_secs(1));
-            let mut close = std::pin::pin!(handle.close(deadline));
-            assert!(futures_util::poll!(&mut close).is_pending());
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while handle.shutdown_reason().is_none() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            if reply_arrives {
-                server.push_server_frame(handle_response(
-                    close_key.message_id,
-                    smb_msg::Command::Close,
-                    60,
-                ));
-            } else {
-                clock.advance_to(deadline).await.unwrap();
-            }
-
-            let report = close.await.unwrap();
-            assert_eq!(report.timed_out, !reply_arrives);
-            assert_eq!(report.unresolved_requests, usize::from(!reply_arrives));
-            let result = settlement
-                .await
-                .expect("owner did not forward the CLOSE result");
-            if reply_arrives {
-                result.expect("server confirmed CLOSE during the drain");
-            } else {
-                assert!(
-                    matches!(result, Err(crate::Error::OutcomeUnknown)),
-                    "{result:?}"
-                );
-            }
+                .is_ok(),
+                "retained CLOSE scenario timed out: {scenario}"
+            );
         }
     }
 
-    fn handle_response(message_id: u64, command: smb_msg::Command, size: u16) -> Bytes {
+    async fn check_retained_close_result(reply_arrives: bool) {
+        let (server, clock, handle, mut events) = test_runtime();
+        let session = handle
+            .create_object(handle.connection_object(), ObjectKind::Session, None)
+            .await
+            .unwrap();
+        let share = handle
+            .create_object(session, ObjectKind::Share, None)
+            .await
+            .unwrap();
+        let mut request = create_operation().into_outgoing();
+        request.guard_create = true;
+        request.message.header.session_id = 5;
+        request.message.header.tree_id = 3.into();
+        let create = handle
+            .submit_operation(
+                TypedOperation::any_status(request).with_dependency(share),
+                None,
+            )
+            .await
+            .unwrap();
+        let create_key = create.key;
+        wait_for_write(&mut events, create_key).await;
+        server.push_server_frame(handle_response(create_key.message_id, Command::Create, 89));
+        let opened = create.completion().await.unwrap();
+        let (reply, settlement) = oneshot::channel();
+        opened.response.create_cleanup.submit(Some(reply));
+        let close_key = RequestKey::new(create_key.generation, create_key.message_id + 1);
+        timeout(
+            Duration::from_secs(1),
+            wait_for_write(&mut events, close_key),
+        )
+        .await
+        .expect("cleanup CLOSE must reach the transport");
+
+        let deadline = clock.now().saturating_add(Duration::from_secs(1));
+        let mut close = std::pin::pin!(handle.close(deadline));
+        assert!(futures_util::poll!(&mut close).is_pending());
+        wait_for_shutdown_start(&handle).await;
+        if reply_arrives {
+            server.push_server_frame(handle_response(close_key.message_id, Command::Close, 60));
+        } else {
+            clock.advance_to(deadline).await.unwrap();
+        }
+
+        let report = close.await.unwrap();
+        assert_eq!(report.timed_out, !reply_arrives);
+        assert_eq!(report.unresolved_requests, usize::from(!reply_arrives));
+        let result = settlement
+            .await
+            .expect("owner did not forward the CLOSE result");
+        if reply_arrives {
+            result.expect("server confirmed CLOSE during the drain");
+        } else {
+            assert!(
+                matches!(result, Err(crate::Error::OutcomeUnknown)),
+                "{result:?}"
+            );
+        }
+    }
+
+    fn handle_response(message_id: u64, command: Command, size: u16) -> Bytes {
         let mut encoded = echo_response(message_id).to_vec();
         encoded.resize(SMB2_HEADER_SIZE + usize::from(size & !1), 0);
         set_wire_command(&mut encoded, command);
@@ -5781,10 +5795,10 @@ mod tests {
             .submit_operation(create_operation(), None)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), gate.progressed.notified())
+        timeout(Duration::from_secs(1), gate.progressed.notified())
             .await
             .unwrap();
-        let exit = tokio::time::timeout(Duration::from_secs(1), async {
+        let exit = timeout(Duration::from_secs(1), async {
             assert!(
                 handle
                     .submit_operation(offloaded_signed_write(), None)
