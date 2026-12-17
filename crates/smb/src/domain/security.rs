@@ -134,6 +134,7 @@ impl Share {
     /// Other non-account trustees are omitted. The interface remains
     /// transparent to the server's backing ACL implementation and does not
     /// expose an ACL-style discriminator.
+    /// Returns [`crate::Error::Backpressure`] if the share's cleanup capacity is full.
     pub fn query_security<'a>(
         &'a self,
         path: &'a SharePath,
@@ -163,6 +164,7 @@ impl Share {
     /// other non-account trustees are omitted before the request is sent.
     /// Windows and POSIX-mapped servers therefore use this same atomic
     /// interface without exposing a server-style discriminator.
+    /// Returns [`crate::Error::Backpressure`] if the share's cleanup capacity is full.
     pub fn set_security<'a>(
         &'a self,
         path: &'a SharePath,

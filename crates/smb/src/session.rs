@@ -4,6 +4,7 @@
 //! including encryption and signing of messages.
 
 use crate::client::UncPath;
+use crate::command::CreateObjectSlot;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::{
@@ -400,11 +401,7 @@ impl SessionContext {
         {
             return Ok(());
         }
-        let permit = self
-            .recovery_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::SessionRecoveryQueueFull)?;
+        let permit = self.reserve_reauthentication()?;
         let recovery = tokio::spawn({
             let context = self.clone();
             async move {
@@ -435,6 +432,15 @@ impl SessionContext {
             _ = &mut deadline => Err(Error::SessionRecoveryWaitTimedOut),
             _ = &mut cancelled => Err(Error::Cancelled("session recovery wait")),
         }
+    }
+
+    pub(crate) fn reserve_reauthentication(
+        &self,
+    ) -> crate::Result<tokio::sync::OwnedSemaphorePermit> {
+        self.recovery_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::SessionRecoveryQueueFull)
     }
 
     pub(crate) async fn reauthenticate(
@@ -661,8 +667,11 @@ impl SessionContext {
         &self,
         parent: crate::runtime::ObjectToken,
         kind: crate::runtime::ObjectKind,
+        slot: Option<CreateObjectSlot>,
     ) -> crate::Result<crate::runtime::ObjectToken> {
-        self.primary_channel().create_object(parent, kind).await
+        self.primary_channel()
+            .create_object(parent, kind, slot)
+            .await
     }
 
     pub(crate) async fn send_recv(

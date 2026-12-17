@@ -1,6 +1,52 @@
+use crate::{Error, error::TimedOutTask};
 use futures_core::future::BoxFuture;
 use futures_util::FutureExt;
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// A single request either expires before admission or hands the
+/// same deadline to the request engine. Both sides use this one-shot claim.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestDeadline {
+    pub(crate) at: Instant,
+    claimed: Arc<AtomicBool>,
+}
+
+impl RequestDeadline {
+    pub(crate) fn new(at: Instant) -> Self {
+        Self {
+            at,
+            claimed: Arc::default(),
+        }
+    }
+
+    pub(crate) fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        Instant::now() >= self.at
+    }
+}
+
+/// Bounds local work without taking over the request engine's wire outcome.
+pub(crate) async fn within_request_deadline<T>(
+    deadline: Option<&RequestDeadline>,
+    future: impl Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    let Some(deadline) = deadline else {
+        return future.await;
+    };
+    let timeout = || Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, Duration::ZERO);
+    tokio::time::timeout_at(deadline.at.into(), future)
+        .await
+        .map_err(|_| timeout())?
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MonotonicTime(u64);
@@ -35,6 +81,12 @@ impl TokioClock {
         Self {
             origin: tokio::time::Instant::now(),
         }
+    }
+
+    pub(crate) fn project(&self, deadline: Instant) -> MonotonicTime {
+        MonotonicTime::ZERO.saturating_add(
+            tokio::time::Instant::from_std(deadline).saturating_duration_since(self.origin),
+        )
     }
 }
 

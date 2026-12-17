@@ -83,6 +83,32 @@ struct WirePipelineConfig {
 }
 
 impl WirePipeline {
+    #[cfg(all(test, feature = "sign_cmac_rustcrypto"))]
+    pub(crate) async fn with_test_signer(executor: BoundedCryptoExecutor, session_id: u64) -> Self {
+        let wire = Self {
+            crypto_executor: executor,
+            ..Self::default()
+        };
+        wire.sessions.write().await.insert(
+            session_id,
+            Arc::new(SessionAndChannel::new(
+                session_id,
+                Arc::new(RwLock::new(crate::session::SessionInfo::new(session_id))),
+            )),
+        );
+        wire.setup_signers.lock().await.insert(
+            session_id,
+            MessageSigner::new(
+                crate::crypto::make_signing_algo(SigningAlgorithmId::AesCmac, &[1; 16]).unwrap(),
+            ),
+        );
+        wire
+    }
+
+    pub(crate) fn failed_preparation_workers(&self) -> usize {
+        self.crypto_executor.failed_workers()
+    }
+
     pub(crate) fn should_prepare_concurrently(&self, request: &CommandRequest) -> bool {
         let signed = matches!(
             request.security,
@@ -391,7 +417,8 @@ impl WirePipeline {
     /// protection policy, or any member with `additional_data`.
     pub async fn transform_outgoing_compound(
         &self,
-        mut msgs: Vec<CommandRequest>,
+        msgs: &mut [CommandRequest],
+        cancellation: CancellationToken,
     ) -> crate::Result<SendFrame> {
         if msgs.is_empty() {
             return Err(crate::Error::InvalidArgument(
@@ -474,7 +501,7 @@ impl WirePipeline {
             })?;
             let (signatures, signed_builder) = self
                 .crypto_executor
-                .execute(signing_bytes, move || {
+                .execute_with_cancellation(signing_bytes, Some(cancellation.clone()), move || {
                     let mut builder = builder;
                     let mut signatures = Vec::with_capacity(headers.len());
                     for (index, mut header) in headers.into_iter().enumerate() {
@@ -503,6 +530,9 @@ impl WirePipeline {
             builder.finish_unsigned()?;
         }
 
+        if cancellation.is_cancelled() {
+            return Err(crate::Error::Cancelled("compound preparation"));
+        }
         let session_id = msgs[0].message.header.session_id;
         self.protect_wire(builder.seal()?, should_encrypt, session_id)
             .await
@@ -783,14 +813,29 @@ impl WirePipeline {
     /// non-compound case). Member order matches the on-wire order, which the
     /// server is required to preserve relative to the request chain (MS-SMB2
     /// 3.3.5.2.7).
+    #[cfg(test)]
     pub async fn transform_incoming_all(&self, data: Bytes) -> crate::Result<Vec<CommandResponse>> {
+        self.transform_incoming_with_cancellation(data, None).await
+    }
+
+    pub(crate) async fn transform_incoming_with_cancellation(
+        &self,
+        data: Bytes,
+        cancellation: Option<CancellationToken>,
+    ) -> crate::Result<Vec<CommandResponse>> {
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(crate::Error::Cancelled("incoming preparation"));
+        }
         let (message, data) = Response::decode_frame(data)?.into_parts();
         let mut form = MessageForm::default();
+        let mut encrypted_session_id = None;
 
         // 1. Decrypt (whole chain)
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
-            form.encrypted = true;
             let decryptor =
                 self.get_decryptor(session_id)
                     .await?
@@ -802,6 +847,8 @@ impl WirePipeline {
                         msg_id: None,
                     }))?;
             let (msg, vec) = decryptor.decrypt_message(encrypted_message)?;
+            form.encrypted = true;
+            encrypted_session_id = Some(session_id);
             (msg, Bytes::from(vec))
         } else {
             (message, data)
@@ -846,6 +893,17 @@ impl WirePipeline {
         let mut current = plain;
         let mut remaining = raw;
         loop {
+            if cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(crate::Error::Cancelled("incoming preparation"));
+            }
+            if encrypted_session_id.is_some_and(|id| id != current.header.session_id) {
+                return Err(crate::Error::InvalidMessage(
+                    "SMB response session differs from the authenticated transform session".into(),
+                ));
+            }
             let next_offset = current.header.next_command as usize;
             // The slice belonging to *this* member is `remaining[..next_offset]`
             // when there's another command after it, else the whole rest of
@@ -868,9 +926,17 @@ impl WirePipeline {
                 *hash = hash.clone().next(&this_slice)?;
             }
             if let Err(e) = self
-                .verify_plain_incoming(&mut current, this_slice.clone(), &mut member_form)
+                .verify_plain_incoming(
+                    &mut current,
+                    this_slice.clone(),
+                    &mut member_form,
+                    cancellation.clone(),
+                )
                 .await
             {
+                if matches!(e, crate::Error::JoinError(_) | crate::Error::Cancelled(_)) {
+                    return Err(e);
+                }
                 tracing::error!("Failed to verify compound member message: {e:?}");
                 return Err(crate::Error::TranformFailed(TransformError {
                     outgoing: false,
@@ -913,6 +979,7 @@ impl WirePipeline {
         message: &mut PlainResponse,
         raw: Bytes,
         form: &mut MessageForm,
+        cancellation: Option<CancellationToken>,
     ) -> crate::Result<()> {
         // A server cannot sign a session-invalidated response with a key it has
         // already discarded. Treat these two statuses only as unauthenticated
@@ -980,7 +1047,7 @@ impl WirePipeline {
             }
         } else {
             self.crypto_executor
-                .execute(verification_bytes, move || {
+                .execute_with_cancellation(verification_bytes, cancellation, move || {
                     signer.verify_signature(&mut header, &raw)
                 })
                 .await??;
@@ -1201,7 +1268,7 @@ mod wire_builder_tests {
                         .write_le(&mut Cursor::new(&mut raw[..Header::STRUCT_SIZE]))
                         .unwrap();
                     let mut form = MessageForm::default();
-                    wire.verify_plain_incoming(&mut response, Bytes::from(raw), &mut form)
+                    wire.verify_plain_incoming(&mut response, Bytes::from(raw), &mut form, None)
                         .await
                         .unwrap();
                     assert!(form.signed);
@@ -1217,6 +1284,39 @@ mod wire_builder_tests {
         );
     }
 
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
+    async fn inbound_worker_panic_preserves_join_error() {
+        let executor = BoundedCryptoExecutor::new(1)
+            .with_start_hook(|| panic!("test verification worker panicked"));
+        let session_id = 19;
+        let wire = WirePipeline::with_test_signer(executor, session_id).await;
+        let mut response = PlainResponse::new(ResponseContent::Logoff(LogoffResponse {}));
+        response.header.session_id = session_id;
+        response.header.message_id = 1;
+        response.header.flags.set_server_to_redir(true);
+        response.header.flags.set_signed(true);
+
+        let mut raw = vec![0; 64 * 1024];
+        response
+            .write_le(&mut Cursor::new(raw.as_mut_slice()))
+            .unwrap();
+        let mut signer = MessageSigner::new(
+            crate::crypto::make_signing_algo(SigningAlgorithmId::AesCmac, &[1; 16]).unwrap(),
+        );
+        response.header.signature = signer
+            .signature_for_segments(&mut response.header.clone(), [raw.as_slice()])
+            .unwrap();
+        response
+            .header
+            .write_le(&mut Cursor::new(&mut raw[..Header::STRUCT_SIZE]))
+            .unwrap();
+
+        let result = wire.transform_incoming_all(Bytes::from(raw)).await;
+        assert!(matches!(result, Err(crate::Error::JoinError(error)) if error.is_panic()));
+        assert_eq!(wire.failed_preparation_workers(), 1);
+    }
+
     #[tokio::test]
     async fn unsigned_session_loss_is_marked_only_as_a_recovery_hint() {
         let mut response = PlainResponse::new(ResponseContent::Logoff(LogoffResponse {}));
@@ -1228,7 +1328,7 @@ mod wire_builder_tests {
         let mut form = MessageForm::default();
 
         WirePipeline::default()
-            .verify_plain_incoming(&mut response, Bytes::from_static(&[0; 64]), &mut form)
+            .verify_plain_incoming(&mut response, Bytes::from_static(&[0; 64]), &mut form, None)
             .await
             .unwrap();
 

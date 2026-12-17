@@ -13,6 +13,8 @@ pub struct NetBiosTransport {
 use crate::error::Result;
 
 impl NetBiosTransport {
+    pub const DEFAULT_PORT: u16 = 139;
+
     pub fn new(timeout: Duration) -> NetBiosTransport {
         NetBiosTransport {
             tcp: Box::new(TcpTransport::new(timeout)),
@@ -93,7 +95,7 @@ impl SmbTransport for NetBiosTransport {
     }
 
     fn default_port(&self) -> u16 {
-        139
+        Self::DEFAULT_PORT
     }
 
     fn split(self: Box<Self>) -> Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)> {

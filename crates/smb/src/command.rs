@@ -1,12 +1,22 @@
+use std::sync::{Arc, OnceLock};
+
 use bytes::Bytes;
 use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, Status};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+use crate::{
+    clock::RequestDeadline,
+    runtime::{ObjectToken, RequestKey},
+};
 
 #[derive(Debug)]
 pub struct CommandRequest {
     pub message: PlainRequest,
 
     pub return_raw_data: bool,
+    /// Keep a CLOSE obligation until the successful CREATE response is claimed.
+    pub(crate) guard_create: bool,
 
     /// Zero-copy write data. Stored as `Bytes` for cheap clone without copying.
     pub additional_data: Option<Bytes>,
@@ -61,6 +71,7 @@ impl CommandRequest {
         CommandRequest {
             message: PlainRequest::new(content),
             return_raw_data: false,
+            guard_create: false,
             additional_data: None,
             channel_id: None,
             security: None,
@@ -106,15 +117,88 @@ impl CommandRequest {
 
 #[derive(Debug)]
 pub struct CommandSubmission {
-    // The message ID for the sent message.
-    pub msg_id: u64,
+    pub(crate) key: RequestKey,
     // If finalized, this is set.
     pub raw: Option<Bytes>,
 }
 
 impl CommandSubmission {
-    pub fn new(msg_id: u64, raw: Option<Bytes>) -> CommandSubmission {
-        CommandSubmission { msg_id, raw }
+    pub(crate) fn new(key: RequestKey, raw: Option<Bytes>) -> CommandSubmission {
+        CommandSubmission { key, raw }
+    }
+}
+
+/// A successful CREATE belongs to this response until a resource takes it.
+pub(crate) type CreateObjectSlot = Arc<OnceLock<ObjectToken>>;
+type CreateReleaseReply = oneshot::Sender<crate::Result<()>>;
+type AbandonedCreate =
+    Box<dyn FnOnce(Option<CreateObjectSlot>, Option<CreateReleaseReply>) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct CreateCleanup {
+    close: Option<AbandonedCreate>,
+    object: Option<CreateObjectSlot>,
+}
+
+impl CreateCleanup {
+    pub(crate) fn arm(
+        &mut self,
+        close: impl FnOnce(Option<CreateObjectSlot>, Option<CreateReleaseReply>) + Send + Sync + 'static,
+    ) {
+        self.close = Some(Box::new(close));
+        self.object = Some(Arc::default());
+    }
+
+    pub(crate) fn object_slot(&self) -> Option<CreateObjectSlot> {
+        self.object.clone()
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.close = None;
+    }
+
+    pub(crate) fn route_release(
+        self,
+        submit: impl FnOnce(Self, Option<CreateReleaseReply>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            close: Some(Box::new(move |_, reply| submit(self, reply))),
+            object: None,
+        }
+    }
+
+    pub(crate) fn submit(mut self, reply: Option<CreateReleaseReply>) {
+        if let Some(close) = self.close.take() {
+            close(self.object.take(), reply);
+        } else if let Some(reply) = reply {
+            let _ = reply.send(Ok(()));
+        }
+    }
+
+    pub(crate) async fn release(self) -> crate::Result<()> {
+        if self.close.is_none() {
+            return Ok(());
+        }
+        let (reply, result) = oneshot::channel();
+        self.submit(Some(reply));
+        result.await.map_err(|_| crate::Error::OutcomeUnknown)?
+    }
+}
+
+impl std::fmt::Debug for CreateCleanup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreateCleanup")
+            .field("armed", &self.close.is_some())
+            .finish()
+    }
+}
+
+impl Drop for CreateCleanup {
+    fn drop(&mut self) {
+        if let Some(close) = self.close.take() {
+            close(self.object.take(), None);
+        }
     }
 }
 
@@ -127,11 +211,17 @@ pub struct CommandResponse {
 
     // How did the message arrive?
     pub form: MessageForm,
+    pub(crate) create_cleanup: CreateCleanup,
 }
 
 impl CommandResponse {
     pub fn new(message: PlainResponse, raw: Bytes, form: MessageForm) -> CommandResponse {
-        CommandResponse { message, raw, form }
+        CommandResponse {
+            message,
+            raw,
+            form,
+            create_cleanup: CreateCleanup::default(),
+        }
     }
 }
 
@@ -172,9 +262,8 @@ pub struct ResponseOptions<'a> {
     /// If not set, no check will be performed.
     pub cmd: Option<Command>,
 
-    /// When receiving a message, only messages with this msg_id will be returned.
-    /// This is mostly used for async message handling, where the client is waiting for a specific message.
-    pub msg_id: u64,
+    /// Exact reservation to receive for a previously submitted request.
+    pub(crate) request_key: Option<RequestKey>,
 
     /// The channel ID to receive messages from, if any.
     pub channel_id: Option<u32>,
@@ -195,6 +284,7 @@ pub struct ResponseOptions<'a> {
     /// A timeout for the receive operation.
     /// If not set, the default timeout of the connection is used.
     pub timeout: Option<std::time::Duration>,
+    pub(crate) request_deadline: Option<RequestDeadline>,
 }
 
 impl<'a> ResponseOptions<'a> {
@@ -212,8 +302,8 @@ impl<'a> ResponseOptions<'a> {
         self
     }
 
-    pub fn with_msg_id_filter(mut self, msg_id: u64) -> Self {
-        self.msg_id = msg_id;
+    pub(crate) fn with_request_key(mut self, key: RequestKey) -> Self {
+        self.request_key = Some(key);
         self
     }
 
@@ -238,11 +328,12 @@ impl<'a> Default for ResponseOptions<'a> {
         ResponseOptions {
             status: &[Status::Success],
             cmd: None,
-            msg_id: 0,
+            request_key: None,
             allow_async: false,
             channel_id: None,
             async_cancel: None,
             timeout: None,
+            request_deadline: None,
         }
     }
 }

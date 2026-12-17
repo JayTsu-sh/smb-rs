@@ -2,6 +2,8 @@
 
 mod batch;
 mod cursor;
+#[cfg(test)]
+mod flush_tests;
 mod metadata;
 mod operation;
 mod rpc;
@@ -37,8 +39,9 @@ use zeroize::Zeroizing;
 use crate::{
     Error,
     runtime::port::{
-        DirectoryAccess, FileAccess, OpenMode, RuntimeClient, RuntimeCredentialProvider,
-        RuntimeCredentials, RuntimeFile, RuntimeResource, RuntimeSession, RuntimeShare,
+        BackgroundCleanup, DirectoryAccess, FileAccess, OpenMode, RuntimeClient,
+        RuntimeCredentialProvider, RuntimeCredentials, RuntimeFile, RuntimeResource,
+        RuntimeSession, RuntimeShare,
     },
 };
 
@@ -288,6 +291,7 @@ pub struct FileOpenOptions {
     mode: OpenMode,
     access: FileAccess,
     persistent_timeout_millis: Option<u32>,
+    background_cleanup: BackgroundCleanup,
 }
 
 /// A validated server Previous Versions token.
@@ -380,12 +384,36 @@ impl FileOpenOptions {
         Self {
             mode,
             access: FileAccess {
+                omit_read: false,
                 write: false,
                 delete: false,
                 write_attributes: false,
             },
             persistent_timeout_millis: None,
+            background_cleanup: BackgroundCleanup::Disabled,
         }
+    }
+
+    /// For short-lived, non-durable handles, keep CLOSE running if the
+    /// caller stops waiting. Dropping the handle also schedules cleanup.
+    /// Opening returns [`Error::Backpressure`] if the share's cleanup capacity is full.
+    pub const fn with_background_cleanup(mut self) -> Self {
+        self.background_cleanup = BackgroundCleanup::ReserveOnOpen;
+        self
+    }
+
+    /// Retains cleanup for a non-durable file, reserving cleanup capacity
+    /// when it closes. On saturation the connection keeps cleanup ownership.
+    pub const fn with_cleanup_on_close(mut self) -> Self {
+        self.background_cleanup = BackgroundCleanup::ReserveOnClose;
+        self
+    }
+
+    /// Controls the default `GENERIC_READ` access on an existing file.
+    /// Disable it when only rename or deletion is needed via [`Self::delete`].
+    pub const fn read(mut self, read: bool) -> Self {
+        self.access.omit_read = !read;
+        self
     }
 
     /// Also requests `GENERIC_WRITE`, which writing ([`File::write_at`],
@@ -431,6 +459,7 @@ impl FileOpenOptions {
 pub struct DirectoryOpenOptions {
     create: bool,
     access: DirectoryAccess,
+    background_cleanup: bool,
 }
 
 impl DirectoryOpenOptions {
@@ -446,6 +475,7 @@ impl DirectoryOpenOptions {
     pub const fn open_existing() -> Self {
         Self {
             create: false,
+            background_cleanup: false,
             access: DirectoryAccess {
                 delete: false,
                 write_attributes: false,
@@ -458,11 +488,20 @@ impl DirectoryOpenOptions {
     pub const fn create_new() -> Self {
         Self {
             create: true,
+            background_cleanup: false,
             access: DirectoryAccess {
                 delete: false,
                 write_attributes: false,
             },
         }
+    }
+
+    /// For short-lived handles, keep CLOSE running if the caller stops
+    /// waiting. Dropping the handle also schedules cleanup.
+    /// Opening returns [`Error::Backpressure`] if the share's cleanup capacity is full.
+    pub const fn with_background_cleanup(mut self) -> Self {
+        self.background_cleanup = true;
+        self
     }
 
     /// Also requests `DELETE`, which deleting or renaming the directory
@@ -744,47 +783,10 @@ impl Share {
                         "resource open permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                let resource = self.inner.runtime.open_resource(path.as_str()).await?;
-                self.record_resource_open();
-                Ok(match resource {
-                    RuntimeResource::File(inner) => Resource::File(Box::new(File {
-                        inner,
-                        close_authority: FileCloseAuthority::new(),
-                        info: OpenInfo::new(OpenKind::File, path.as_str()),
-                    })),
-                    RuntimeResource::Directory(inner) => Resource::Directory(Directory {
-                        inner,
-                        close_authority: FileCloseAuthority::new(),
-                        info: OpenInfo::new(OpenKind::Directory, path.as_str()),
-                    }),
-                    RuntimeResource::Pipe(inner) => Resource::Pipe(Pipe {
-                        inner,
-                        close_authority: FileCloseAuthority::new(),
-                        info: OpenInfo::new(OpenKind::Pipe, path.as_str()),
-                    }),
-                })
-            })
-        })
-    }
-
-    pub fn open_security<'a>(
-        &'a self,
-        path: &SharePath,
-        options: SecurityOpenOptions,
-    ) -> Operation<'a, Resource> {
-        let path = path.clone();
-        Operation::new(move |context| {
-            Box::pin(async move {
-                context.remaining()?;
-                if context.replay != ReplayPolicy::Never {
-                    return Err(Error::UnsupportedOperation(
-                        "security open permits only ReplayPolicy::Never".into(),
-                    ));
-                }
                 let resource = self
                     .inner
                     .runtime
-                    .open_security_resource(path.as_str(), true, options.writes_dacl())
+                    .open_resource(path.as_str(), context.request_deadline)
                     .await?;
                 self.record_resource_open();
                 Ok(match resource {
@@ -806,6 +808,54 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
+    }
+
+    pub fn open_security<'a>(
+        &'a self,
+        path: &SharePath,
+        options: SecurityOpenOptions,
+    ) -> Operation<'a, Resource> {
+        let path = path.clone();
+        Operation::new(move |context| {
+            Box::pin(async move {
+                context.remaining()?;
+                if context.replay != ReplayPolicy::Never {
+                    return Err(Error::UnsupportedOperation(
+                        "security open permits only ReplayPolicy::Never".into(),
+                    ));
+                }
+                let resource = self
+                    .inner
+                    .runtime
+                    .open_security_resource(
+                        path.as_str(),
+                        true,
+                        options.writes_dacl(),
+                        context.request_deadline,
+                    )
+                    .await?;
+                self.record_resource_open();
+                Ok(match resource {
+                    RuntimeResource::File(inner) => Resource::File(Box::new(File {
+                        inner,
+                        close_authority: FileCloseAuthority::new(),
+                        info: OpenInfo::new(OpenKind::File, path.as_str()),
+                    })),
+                    RuntimeResource::Directory(inner) => Resource::Directory(Directory {
+                        inner,
+                        close_authority: FileCloseAuthority::new(),
+                        info: OpenInfo::new(OpenKind::Directory, path.as_str()),
+                    }),
+                    RuntimeResource::Pipe(inner) => Resource::Pipe(Pipe {
+                        inner,
+                        close_authority: FileCloseAuthority::new(),
+                        info: OpenInfo::new(OpenKind::Pipe, path.as_str()),
+                    }),
+                })
+            })
+        })
+        .with_engine_deadline()
     }
 
     pub fn open_file<'a>(
@@ -830,6 +880,8 @@ impl Share {
                         options.mode,
                         options.access,
                         options.persistent_timeout_millis,
+                        options.background_cleanup,
+                        context.request_deadline,
                     )
                     .await?;
                 self.record_resource_open();
@@ -840,6 +892,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn open_file_at_version<'a>(
@@ -860,7 +913,7 @@ impl Share {
                 let inner = self
                     .inner
                     .runtime
-                    .open_file_at_version(path.as_str(), timestamp)
+                    .open_file_at_version(path.as_str(), timestamp, context.request_deadline)
                     .await?;
                 self.record_resource_open();
                 Ok(File {
@@ -870,6 +923,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn open_directory<'a>(
@@ -889,7 +943,13 @@ impl Share {
                 let inner = self
                     .inner
                     .runtime
-                    .open_directory(path.as_create_name(), options.create, options.access)
+                    .open_directory(
+                        path.as_create_name(),
+                        options.create,
+                        options.access,
+                        options.background_cleanup,
+                        context.request_deadline,
+                    )
                     .await?;
                 self.record_resource_open();
                 Ok(Directory {
@@ -899,6 +959,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn open_pipe<'a>(&'a self, name: &PipeName) -> Operation<'a, Pipe> {
@@ -911,7 +972,11 @@ impl Share {
                         "pipe open permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                let inner = self.inner.runtime.open_pipe(name.as_str()).await?;
+                let inner = self
+                    .inner
+                    .runtime
+                    .open_pipe(name.as_str(), context.request_deadline)
+                    .await?;
                 self.record_resource_open();
                 Ok(Pipe {
                     inner,
@@ -920,6 +985,7 @@ impl Share {
                 })
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn close(&self) -> Operation<'_, CloseReport> {
@@ -1150,9 +1216,10 @@ impl File {
         Operation::new(move |context| {
             Box::pin(async move {
                 context.remaining()?;
-                self.inner.flush().await
+                self.inner.flush(context.request_deadline).await
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn persistent_granted(&self) -> bool {
@@ -1212,12 +1279,14 @@ impl File {
                         offset,
                         max_len.min(self.inner.maximum_read_size()),
                         timeout,
+                        context.request_deadline.clone(),
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
                     .await
             })
         })
+        .with_engine_deadline()
     }
 
     /// Writes up to one negotiated write chunk at `offset`.
@@ -1238,12 +1307,14 @@ impl File {
                         offset,
                         bytes,
                         timeout,
+                        context.request_deadline.clone(),
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
                     .await
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn read_at_into<'a>(&'a self, offset: u64, buffer: &'a mut [u8]) -> Operation<'a, usize> {
@@ -1256,6 +1327,7 @@ impl File {
                         offset,
                         u32::try_from(buffer.len())?.min(self.inner.maximum_read_size()),
                         timeout,
+                        None,
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
@@ -1285,6 +1357,7 @@ impl File {
                         offset,
                         bytes,
                         timeout,
+                        None,
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
@@ -1306,6 +1379,7 @@ impl File {
                         offset,
                         first_length,
                         context.remaining()?,
+                        None,
                         context.cancellation.clone(),
                         context.runtime_replay(),
                     )
@@ -1335,6 +1409,7 @@ impl File {
                             position,
                             request_length,
                             context.remaining()?,
+                            None,
                             context.cancellation.clone(),
                             context.runtime_replay(),
                         )
@@ -1376,6 +1451,7 @@ impl File {
                                         .min(bytes.len()),
                             ),
                             context.remaining()?,
+                            None,
                             context.cancellation.clone(),
                             context.runtime_replay(),
                         )
@@ -1408,9 +1484,10 @@ impl File {
                         "file delete permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                self.inner.delete().await
+                self.inner.delete(context.request_deadline).await
             })
         })
+        .with_engine_deadline()
     }
 
     /// Renames this file; an existing destination fails with
@@ -1427,9 +1504,12 @@ impl File {
                         "file rename permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                self.inner.rename(destination.as_str(), false).await
+                self.inner
+                    .rename(destination.as_str(), false, context.request_deadline)
+                    .await
             })
         })
+        .with_engine_deadline()
     }
 
     /// Renames this file and atomically replaces an existing destination.
@@ -1445,9 +1525,12 @@ impl File {
                         "file replace permits only ReplayPolicy::Never".into(),
                     ));
                 }
-                self.inner.rename(destination.as_str(), true).await
+                self.inner
+                    .rename(destination.as_str(), true, context.request_deadline)
+                    .await
             })
         })
+        .with_engine_deadline()
     }
 
     pub fn close(&self) -> Operation<'_, CloseOutcome> {

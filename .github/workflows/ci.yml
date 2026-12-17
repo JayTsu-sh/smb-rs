@@ -30,6 +30,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check Rust workspace without a Python interpreter
+        env:
+          PYO3_PYTHON: /no-python-interpreter
+        run: cargo check --locked --workspace
+
       - name: Lint all targets and features
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -38,3 +43,56 @@ jobs:
 
       - name: Test documentation
         run: cargo test --workspace --doc
+
+  python-wheel:
+    name: Build Python abi3 wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build wheel
+        run: |
+          python -m pip install "maturin[zig]>=1,<2"
+          maturin build --locked --release --zig --compatibility manylinux_2_28 --interpreter python --out wheel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smb-python-abi3
+          path: wheel/*.whl
+          if-no-files-found: error
+
+  python-samba:
+    name: Python ${{ matrix.python-version }} Samba acceptance
+    needs: python-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: smb-python-abi3
+          path: wheel
+      - name: Install Samba
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samba
+      - name: Install Rust for the Samba transport regression
+        if: matrix.python-version == '3.11'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test installed wheel
+        env:
+          SMB_TEST_RUN_RUST_CREDIT_ROLLBACK: ${{ matrix.python-version == '3.11' && '1' || '0' }}
+        run: |
+          python -m venv "$RUNNER_TEMP/smb-wheel"
+          "$RUNNER_TEMP/smb-wheel/bin/python" -m pip install wheel/*.whl
+          bash python/tests/run-samba.sh "$RUNNER_TEMP/smb-wheel/bin/python"

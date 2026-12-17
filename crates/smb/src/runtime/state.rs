@@ -1,11 +1,11 @@
 use super::reducer::{
     CallerOutcome, GenerationId, ReduceEffect, RequestEvent, RequestKey, RequestRecord,
-    ResponseProgress, TerminalOutcome,
+    ResponseProgress, SendProgress, TerminalOutcome,
 };
 use crate::clock::MonotonicTime;
 use crate::error::NetworkFailure;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +72,9 @@ pub(crate) enum OwnerEvent {
         key: RequestKey,
         event: RequestProgress,
     },
+    WriteAborted {
+        key: RequestKey,
+    },
     PrepareFailed {
         key: RequestKey,
     },
@@ -102,6 +105,7 @@ pub(crate) enum OwnerEffect {
         effect: ReduceEffect,
     },
     ReservationRolledBack(RequestKey),
+    AbortUnsent(RequestKey),
     CreditGrantApplied {
         key: RequestKey,
         grant: u16,
@@ -146,11 +150,73 @@ struct OwnedRequest {
     deadline_version: u64,
 }
 
+/// Inclusive ranges of granted IDs that have neither been reserved nor sent.
+#[derive(Clone)]
+struct SequenceWindow {
+    available: BTreeMap<u64, u64>,
+    next_grant: Option<u64>,
+}
+
+impl SequenceWindow {
+    fn new(first: u64, credits: u32) -> Self {
+        let mut window = Self {
+            available: BTreeMap::new(),
+            next_grant: Some(first),
+        };
+        window.grant(credits);
+        window
+    }
+
+    fn grant(&mut self, credits: u32) {
+        if let Some(first) = self.next_grant
+            && credits != 0
+        {
+            let last = first.saturating_add(u64::from(credits) - 1);
+            self.release(first, last);
+            self.next_grant = last.checked_add(1);
+        }
+    }
+
+    fn first_range(&self, charge: u16) -> Option<(u64, u64)> {
+        let span = u64::from(charge.checked_sub(1)?);
+        self.available
+            .iter()
+            .find_map(|(&first, &last)| (last - first >= span).then_some((first, last)))
+    }
+
+    fn reserve(&mut self, charge: u16) -> Option<u64> {
+        let (first, last) = self.first_range(charge)?;
+        self.available.remove(&first);
+        if last - first >= u64::from(charge) {
+            self.available.insert(first + u64::from(charge), last);
+        }
+        Some(first)
+    }
+
+    fn release(&mut self, mut first: u64, mut last: u64) {
+        if let Some((&previous, &end)) = self.available.range(..first).next_back()
+            && end.checked_add(1) == Some(first)
+        {
+            self.available.remove(&previous);
+            first = previous;
+        }
+        if let Some(next) = last.checked_add(1)
+            && let Some(end) = self.available.remove(&next)
+        {
+            last = end;
+        }
+        self.available.insert(first, last);
+    }
+}
+
 /// All mutable request authority for exactly one physical generation.
 pub(crate) struct GenerationState {
     generation: GenerationId,
     limits: AdmissionLimits,
-    next_message_id: Option<u64>,
+    sequence_window: SequenceWindow,
+    highest_reserved_id: Option<u64>,
+    next_reservation: u64,
+    reused_ids: HashMap<u64, RequestKey>,
     available_credits: u32,
     total_credits: u32,
     pending_extra_credits: u32,
@@ -158,6 +224,8 @@ pub(crate) struct GenerationState {
     admitted_operations: usize,
     retained_payload_bytes: u64,
     requests: HashMap<RequestKey, OwnedRequest>,
+    // Includes callers awaiting replies and tombstones awaiting late replies.
+    unresolved_wire: HashSet<RequestKey>,
     async_index: HashMap<u64, RequestKey>,
     deadlines: BinaryHeap<Reverse<DeadlineEntry>>,
     next_deadline_sequence: u64,
@@ -189,7 +257,10 @@ impl GenerationState {
         Self {
             generation,
             limits,
-            next_message_id: Some(initial_message_id),
+            sequence_window: SequenceWindow::new(initial_message_id, initial_credits),
+            highest_reserved_id: None,
+            next_reservation: 1,
+            reused_ids: HashMap::new(),
             available_credits: initial_credits,
             total_credits: initial_credits,
             pending_extra_credits: 0,
@@ -197,6 +268,7 @@ impl GenerationState {
             admitted_operations: 0,
             retained_payload_bytes: 0,
             requests: HashMap::new(),
+            unresolved_wire: HashSet::new(),
             async_index: HashMap::new(),
             deadlines: BinaryHeap::new(),
             next_deadline_sequence: 0,
@@ -214,6 +286,7 @@ impl GenerationState {
             } => vec![self.admit(payload_bytes, credit_charge, caller_deadline)],
             OwnerEvent::Request { key, event } => self.request_event(key, event),
             OwnerEvent::PrepareFailed { key } => self.prepare_failed(key),
+            OwnerEvent::WriteAborted { key } => self.release_aborted_write(key),
             OwnerEvent::Cancel { key, now } => self.cancel(key, now),
             OwnerEvent::Response {
                 key,
@@ -247,8 +320,6 @@ impl GenerationState {
                 available: self.available_credits,
                 requested: credit_charge,
             })
-        } else if self.next_message_id.is_none() {
-            Some(AdmissionError::MessageIdExhausted)
         } else {
             None
         };
@@ -256,10 +327,35 @@ impl GenerationState {
             return OwnerEffect::AdmissionRejected(error);
         }
 
-        let Some(message_id) = self.next_message_id else {
-            return OwnerEffect::AdmissionRejected(AdmissionError::MessageIdExhausted);
+        let Some(message_id) = self.sequence_window.reserve(credit_charge) else {
+            let error = if self.sequence_window.next_grant.is_none() {
+                AdmissionError::MessageIdExhausted
+            } else {
+                AdmissionError::CreditsExhausted {
+                    available: self.available_credits,
+                    requested: credit_charge,
+                }
+            };
+            return OwnerEffect::AdmissionRejected(error);
         };
-        self.next_message_id = message_id.checked_add(u64::from(credit_charge));
+        let mut key = RequestKey::new(self.generation, message_id);
+        if self
+            .highest_reserved_id
+            .is_some_and(|highest| message_id <= highest)
+        {
+            let Some(next_reservation) = self.next_reservation.checked_add(1) else {
+                self.sequence_window
+                    .release(message_id, message_id + u64::from(credit_charge - 1));
+                return OwnerEffect::AdmissionRejected(AdmissionError::MessageIdExhausted);
+            };
+            let previous = self.key_for_message_id(message_id);
+            self.requests.remove(&previous);
+            key.reservation = self.next_reservation;
+            self.next_reservation = next_reservation;
+            self.reused_ids.insert(message_id, key);
+        }
+        let last = message_id + u64::from(credit_charge - 1);
+        self.highest_reserved_id = self.highest_reserved_id.max(Some(last));
         let projected_total = self
             .total_credits
             .saturating_add(self.pending_extra_credits);
@@ -268,7 +364,6 @@ impl GenerationState {
             .saturating_add(requested_extra_credits)
             .min(u32::from(u16::MAX)) as u16;
         let requested_extra_credits = u32::from(credit_request) - u32::from(credit_charge);
-        let key = RequestKey::new(self.generation, message_id);
         let plan = PreparationPlan {
             key,
             payload_bytes,
@@ -318,7 +413,14 @@ impl GenerationState {
             RequestProgress::WriteProgress { bytes } => RequestEvent::WriteProgress { bytes },
             RequestProgress::WriteComplete => RequestEvent::WriteComplete,
         };
+        let already_committed = request.lifecycle.wire_committed();
         let effect = request.lifecycle.reduce(lifecycle_event);
+        if !already_committed
+            && request.lifecycle.wire_committed()
+            && request.lifecycle.caller_is_open()
+        {
+            self.unresolved_wire.insert(key);
+        }
         let write_completed = matches!(event, RequestProgress::WriteComplete);
         let effects = vec![OwnerEffect::Request { key, effect }];
         if write_completed {
@@ -360,8 +462,8 @@ impl GenerationState {
             ) {
                 effects.push(OwnerEffect::GenerationUnhealthy { key });
             }
-        } else if self.rollback(key) {
-            effects.push(OwnerEffect::ReservationRolledBack(key));
+        } else {
+            self.rollback_uncommitted(key, &mut effects);
         }
         effects
     }
@@ -427,8 +529,8 @@ impl GenerationState {
                         ) {
                             effects.push(OwnerEffect::GenerationUnhealthy { key: entry.key });
                         }
-                    } else if self.rollback(entry.key) {
-                        effects.push(OwnerEffect::ReservationRolledBack(entry.key));
+                    } else {
+                        self.rollback_uncommitted(entry.key, &mut effects);
                     }
                 }
                 DeadlineKind::Tombstone => {
@@ -541,6 +643,9 @@ impl GenerationState {
         }
 
         // Protocol bookkeeping deliberately precedes caller completion.
+        if !request.lifecycle.wire_committed() && request.lifecycle.caller_is_open() {
+            self.unresolved_wire.insert(key);
+        }
         request.lifecycle.observe_response_commitment();
         if request.payload_held {
             self.retained_payload_bytes -= request.payload_bytes;
@@ -558,6 +663,7 @@ impl GenerationState {
             ];
         };
         self.available_credits = available;
+        self.sequence_window.grant(u32::from(credit_grant));
         let mut effects = vec![OwnerEffect::CreditGrantApplied {
             key,
             grant: credit_grant,
@@ -605,6 +711,28 @@ impl GenerationState {
         vec![OwnerEffect::Request { key, effect }]
     }
 
+    fn rollback_uncommitted(&mut self, key: RequestKey, effects: &mut Vec<OwnerEffect>) {
+        if self
+            .request(key)
+            .is_some_and(|request| request.send() == SendProgress::Queued)
+        {
+            effects.push(OwnerEffect::AbortUnsent(key));
+        } else if self.rollback(key) {
+            effects.push(OwnerEffect::ReservationRolledBack(key));
+        }
+    }
+
+    fn release_aborted_write(&mut self, key: RequestKey) -> Vec<OwnerEffect> {
+        if self.request(key).is_some_and(|request| {
+            request.send() == SendProgress::Queued && !request.caller_is_open()
+        }) && self.rollback(key)
+        {
+            vec![OwnerEffect::ReservationRolledBack(key)]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn rollback(&mut self, key: RequestKey) -> bool {
         let Some(request) = self.requests.get_mut(&key) else {
             return false;
@@ -623,6 +751,10 @@ impl GenerationState {
             self.pending_extra_credits = self
                 .pending_extra_credits
                 .saturating_sub(request.requested_extra_credits);
+            self.sequence_window.release(
+                key.message_id,
+                key.message_id + u64::from(request.credit_charge - 1),
+            );
             request.credit_obligation = false;
         }
         self.release_request_ownership(key);
@@ -640,6 +772,7 @@ impl GenerationState {
     }
 
     fn release_request_ownership(&mut self, key: RequestKey) {
+        self.unresolved_wire.remove(&key);
         self.release_payload(key);
         let Some(request) = self.requests.get_mut(&key) else {
             return;
@@ -667,6 +800,36 @@ impl GenerationState {
         self.requests.get(&key).map(|request| &request.lifecycle)
     }
 
+    pub(crate) fn key_for_message_id(&self, message_id: u64) -> RequestKey {
+        self.reused_ids
+            .get(&message_id)
+            .copied()
+            .unwrap_or_else(|| RequestKey::new(self.generation, message_id))
+    }
+
+    pub(crate) fn wait_for_credit_range(&self, charge: u16) -> bool {
+        self.sequence_window.next_grant.is_some()
+            && self.sequence_window.first_range(charge).is_none()
+    }
+
+    pub(crate) fn largest_credit_range(&self) -> u16 {
+        self.sequence_window
+            .available
+            .iter()
+            .map(|(&first, &last)| {
+                u16::try_from(last - first).map_or(u16::MAX, |span| span.saturating_add(1))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn can_reserve_all(&self, charges: &[u16]) -> bool {
+        let mut window = self.sequence_window.clone();
+        charges
+            .iter()
+            .all(|&charge| window.reserve(charge).is_some())
+    }
+
     pub(crate) const fn available_credits(&self) -> u32 {
         self.available_credits
     }
@@ -691,6 +854,37 @@ impl GenerationState {
         self.unhealthy
     }
 
+    pub(crate) fn close_unsent(&mut self, active_members: &[RequestKey]) -> Vec<OwnerEffect> {
+        let keys = self
+            .requests
+            .iter()
+            .filter(|(key, request)| {
+                request.lifecycle.caller_is_open()
+                    && !request.lifecycle.wire_committed()
+                    && !active_members.contains(key)
+            })
+            .map(|(&key, _)| key)
+            .collect::<Vec<_>>();
+        let mut effects = Vec::with_capacity(keys.len() * 2);
+        for key in keys {
+            if let Some(request) = self.requests.get_mut(&key) {
+                effects.push(OwnerEffect::Request {
+                    key,
+                    effect: request.lifecycle.reduce(RequestEvent::Disconnect(None)),
+                });
+            }
+            if self.rollback(key) {
+                effects.push(OwnerEffect::ReservationRolledBack(key));
+            }
+        }
+        effects
+    }
+
+    pub(crate) fn unresolved_wire_requests(&self) -> usize {
+        self.unresolved_wire.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn unresolved_callers(&self) -> usize {
         self.requests
             .values()
@@ -760,6 +954,82 @@ mod tests {
         let second = admit(&mut state, 0, 1);
         assert_eq!(first.message_id, 40);
         assert_eq!(second.message_id, 56);
+    }
+
+    #[test]
+    fn unsent_timeout_releases_the_exact_message_id_interval() {
+        let mut state = GenerationState::new(
+            GENERATION,
+            40,
+            4,
+            4,
+            AdmissionLimits {
+                max_operations: 4,
+                ..LIMITS
+            },
+            DRAIN_TIMEOUT,
+        );
+        let deadline = MonotonicTime::ZERO.saturating_add(Duration::from_secs(1));
+        let first = admit(&mut state, 0, 1);
+        let expired = admit_with_deadline(&mut state, 0, 2, Some(deadline));
+        let last = admit(&mut state, 0, 1);
+
+        state.reduce(OwnerEvent::AdvanceTime { now: deadline });
+        assert_eq!(state.available_credits(), 2);
+        let replacement = admit(&mut state, 0, 2);
+        assert_eq!(replacement.message_id, expired.message_id);
+        assert_ne!(replacement, expired);
+        assert!(first.message_id < replacement.message_id);
+        assert!(replacement.message_id + 2 <= last.message_id);
+    }
+
+    #[test]
+    fn active_timeout_releases_ids_only_after_zero_byte_abort() {
+        let mut state = state();
+        let deadline = MonotonicTime::ZERO.saturating_add(Duration::from_secs(1));
+        let expired = admit_with_deadline(&mut state, 0, 4, Some(deadline));
+        state.reduce(OwnerEvent::Request {
+            key: expired,
+            event: RequestProgress::Queued,
+        });
+        let effects = state.reduce(OwnerEvent::AdvanceTime { now: deadline });
+        assert!(effects.contains(&OwnerEffect::AbortUnsent(expired)));
+        assert_eq!(state.available_credits(), 0);
+        state.reduce(OwnerEvent::WriteAborted { key: expired });
+        let replacement = admit(&mut state, 0, 4);
+        assert_eq!(replacement.message_id, expired.message_id);
+        assert_eq!(
+            state.key_for_message_id(replacement.message_id),
+            replacement
+        );
+
+        state.reduce(OwnerEvent::Cancel {
+            key: expired,
+            now: deadline,
+        });
+        state.reduce(OwnerEvent::WriteAborted { key: expired });
+        state.reduce(OwnerEvent::Request {
+            key: expired,
+            event: RequestProgress::WriteComplete,
+        });
+        assert_eq!(state.available_credits(), 0);
+        assert!(state.request(replacement).unwrap().caller_is_open());
+        assert!(!state.request(replacement).unwrap().wire_committed());
+    }
+
+    #[test]
+    fn sequence_window_requires_contiguous_credits_and_merges_returned_ranges() {
+        let mut window = SequenceWindow::new(40, 4);
+        for id in 40..44 {
+            assert_eq!(window.reserve(1), Some(id));
+        }
+        window.release(40, 40);
+        window.release(42, 42);
+        assert_eq!(window.reserve(2), None);
+        window.release(41, 41);
+        assert_eq!(window.reserve(3), Some(40));
+        window.grant(2);
+        assert_eq!(window.reserve(2), Some(44));
     }
 
     #[test]
@@ -853,7 +1123,7 @@ mod tests {
             key: first,
             now: MonotonicTime::ZERO,
         });
-        assert_eq!(admit(&mut state, 1, 1).message_id, 10);
+        assert_eq!(admit(&mut state, 1, 1).message_id, 9);
     }
 
     #[test]
@@ -861,9 +1131,9 @@ mod tests {
         let mut state = GenerationState::new(GENERATION, u64::MAX, 2, 2, LIMITS, DRAIN_TIMEOUT);
         let key = admit(&mut state, 0, 1);
         assert_eq!(key.message_id, u64::MAX);
-        state.reduce(OwnerEvent::Cancel {
+        state.reduce(OwnerEvent::Request {
             key,
-            now: MonotonicTime::ZERO,
+            event: RequestProgress::WriteComplete,
         });
         assert_eq!(
             state.reduce(OwnerEvent::Admit {
@@ -1204,6 +1474,78 @@ mod tests {
         assert_eq!(effects, vec![OwnerEffect::StaleDeadlineIgnored(key)]);
         assert!(!state.is_unhealthy());
         assert!(!state.request(key).is_some_and(RequestRecord::is_tombstone));
+    }
+
+    #[test]
+    fn unresolved_wire_requests_track_commitment_and_settlement() {
+        let mut state = GenerationState::new(
+            GENERATION,
+            40,
+            4,
+            4,
+            AdmissionLimits {
+                max_operations: 3,
+                ..LIMITS
+            },
+            DRAIN_TIMEOUT,
+        );
+        for _ in 0..32 {
+            let key = admit(&mut state, 0, 1);
+            state.reduce(OwnerEvent::Request {
+                key,
+                event: RequestProgress::WriteComplete,
+            });
+            assert_eq!(state.unresolved_wire_requests(), 1);
+            state.reduce(OwnerEvent::Response {
+                key,
+                event: ResponseEvent::Final,
+                credit_grant: 1,
+            });
+            assert_eq!(state.unresolved_wire_requests(), 0);
+        }
+
+        let sent = admit(&mut state, 0, 1);
+        let early_reply = admit(&mut state, 0, 1);
+        let unsent = admit(&mut state, 0, 1);
+        state.reduce(OwnerEvent::Request {
+            key: sent,
+            event: RequestProgress::WriteProgress { bytes: 1 },
+        });
+        state.reduce(OwnerEvent::Request {
+            key: sent,
+            event: RequestProgress::WriteComplete,
+        });
+        state.reduce(OwnerEvent::Response {
+            key: early_reply,
+            event: ResponseEvent::Pending { async_id: 7 },
+            credit_grant: 1,
+        });
+        state.reduce(OwnerEvent::Request {
+            key: early_reply,
+            event: RequestProgress::WriteComplete,
+        });
+        assert_eq!(state.unresolved_wire_requests(), 2);
+        state.close_unsent(&[]);
+        assert_eq!(
+            state.terminal_outcome(unsent),
+            Some(TerminalOutcome::GenerationClosed)
+        );
+        state.reduce(OwnerEvent::Cancel {
+            key: sent,
+            now: MonotonicTime::ZERO,
+        });
+        assert_eq!(state.unresolved_wire_requests(), 2);
+
+        for _ in 0..2 {
+            state.reduce(OwnerEvent::Response {
+                key: sent,
+                event: ResponseEvent::Final,
+                credit_grant: 1,
+            });
+        }
+        assert_eq!(state.unresolved_wire_requests(), 1);
+        state.reduce(OwnerEvent::Disconnect(None));
+        assert_eq!(state.unresolved_wire_requests(), 0);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::command::CreateObjectSlot;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -120,6 +121,16 @@ impl Tree {
     ///     That is, assuming it is NOT prefixed with "\\". This is rquired for a proper DFS referral file open. ("DFS normalization", MS-SMB2 2.2.13 + 3.3.5.9)
     #[tracing::instrument(level = "debug", skip_all, fields(file_name = %file_name))]
     pub async fn create(&self, file_name: &str, args: &FileCreateArgs) -> crate::Result<Resource> {
+        let (resource, mut cleanup) = self.create_guarded(file_name, args).await?;
+        cleanup.disarm();
+        Ok(resource)
+    }
+
+    pub(crate) async fn create_guarded(
+        &self,
+        file_name: &str,
+        args: &FileCreateArgs,
+    ) -> crate::Result<(Resource, crate::command::CreateCleanup)> {
         let info = self.context.info()?;
         Resource::create(
             file_name,
@@ -130,6 +141,10 @@ impl Tree {
             info.share_flags.dfs(),
         )
         .await
+    }
+
+    pub(crate) fn stop_admission(&self) {
+        self.context.closing.store(true, Ordering::Release);
     }
 
     pub(crate) fn object_token(&self) -> crate::runtime::ObjectToken {
@@ -164,6 +179,7 @@ impl Drop for TreeRecoveryFlag<'_> {
 pub(crate) struct TreeContext {
     generation: arc_swap::ArcSwap<TreeGeneration>,
     closed: AtomicBool,
+    closing: AtomicBool,
 
     upstream: Upstream,
 
@@ -190,6 +206,7 @@ impl TreeContext {
                 object,
             }),
             closed: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             upstream: upstream.clone(),
             tree_name,
             recovery: tokio::sync::Mutex::new(()),
@@ -210,7 +227,7 @@ impl TreeContext {
 
     pub(crate) async fn reconnect(self: &Arc<Self>) -> crate::Result<()> {
         let _owner = self.recovery.lock().await;
-        if self.closed.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(Error::InvalidState("Tree is closed".into()));
         }
         let previous = self.generation();
@@ -266,7 +283,7 @@ impl TreeContext {
             return Err(last_error
                 .unwrap_or_else(|| Error::InvalidState("Share recovery is disabled".into())));
         };
-        if self.closed.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(Error::InvalidState("Tree closed during recovery".into()));
         }
         self.generation.store(Arc::new(candidate));
@@ -279,6 +296,9 @@ impl TreeContext {
         timeout: Option<std::time::Duration>,
         cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> crate::Result<()> {
+        if self.closing.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return Err(Error::InvalidState("Tree is closed".to_string()));
+        }
         let generation = self.generation();
         if !self.recovering.load(Ordering::Acquire)
             && generation.session == self.upstream.session_object()?
@@ -323,7 +343,7 @@ impl TreeContext {
         &self,
         mut msg: CommandRequest,
     ) -> crate::Result<(CommandRequest, Arc<TreeGeneration>)> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(Error::InvalidState("Tree is closed".to_string()));
         }
         let generation = self.generation();
@@ -367,9 +387,10 @@ impl TreeContext {
     pub(crate) async fn create_resource_object_for(
         &self,
         share: crate::runtime::ObjectToken,
+        slot: Option<CreateObjectSlot>,
     ) -> crate::Result<crate::runtime::ObjectToken> {
         self.upstream
-            .create_object(share, crate::runtime::ObjectKind::Resource)
+            .create_object(share, crate::runtime::ObjectKind::Resource, slot)
             .await
     }
 
@@ -491,7 +512,7 @@ impl TreeContext {
     }
 
     pub fn info(&self) -> crate::Result<Arc<TreeConnectInfo>> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(Error::InvalidState("Tree is closed".to_string()));
         }
         Ok(Arc::new(self.generation().info.clone()))

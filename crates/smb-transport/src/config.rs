@@ -9,3 +9,13 @@ pub enum TransportConfig {
     /// Use NetBIOS over TCP transport protocol.
     NetBios,
 }
+
+impl TransportConfig {
+    pub const fn default_port(&self) -> u16 {
+        match self {
+            Self::Tcp => crate::TcpTransport::DEFAULT_PORT,
+            #[cfg(feature = "netbios-transport")]
+            Self::NetBios => crate::NetBiosTransport::DEFAULT_PORT,
+        }
+    }
+}

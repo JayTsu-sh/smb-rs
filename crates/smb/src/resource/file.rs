@@ -4,6 +4,7 @@ use std::ops::{Deref, DerefMut};
 
 pub(crate) struct FileOperationOptions {
     pub(crate) timeout: Option<std::time::Duration>,
+    pub(crate) request_deadline: Option<crate::clock::RequestDeadline>,
     pub(crate) cancellation: Option<tokio_util::sync::CancellationToken>,
     pub(crate) replay: crate::runtime::ReplayPolicy,
 }
@@ -12,6 +13,7 @@ impl Default for FileOperationOptions {
     fn default() -> Self {
         Self {
             timeout: None,
+            request_deadline: None,
             cancellation: None,
             replay: crate::runtime::ReplayPolicy::NeverReplay,
         }
@@ -141,6 +143,7 @@ impl File {
         if let Some(cancellation) = operation.cancellation {
             options = options.with_cancellation_token(cancellation);
         }
+        options.request_deadline = operation.request_deadline;
         self.handle
             .execute_request_with_replay(request, options, operation.replay)
             .await
@@ -188,6 +191,7 @@ impl File {
         if let Some(cancellation) = operation.cancellation {
             options = options.with_cancellation_token(cancellation);
         }
+        options.request_deadline = operation.request_deadline;
         let response = self
             .handle
             .execute_request_with_replay(outgoing, options, operation.replay)
@@ -209,18 +213,19 @@ impl File {
 
     /// Sends a flush request to the server to flush the file.
     #[tracing::instrument(level = "debug", skip_all, fields(name = %self.handle.name()))]
-    pub async fn flush(&self) -> std::io::Result<()> {
-        let _response = self
-            .handle
-            .execute_content(
-                FlushRequest {
-                    file_id: self.handle.file_id().await.map_err(std::io::Error::other)?,
-                }
-                .into(),
-                ResponseOptions::new().with_allow_async(true),
-            )
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    pub(crate) async fn flush_with_deadline(
+        &self,
+        deadline: Option<RequestDeadline>,
+    ) -> crate::Result<()> {
+        let file_id = within_request_deadline(deadline.as_ref(), self.handle.file_id()).await?;
+        let mut options = ResponseOptions::new().with_allow_async(true);
+        options.request_deadline = deadline;
+        self.handle
+            .execute_content(FlushRequest { file_id }.into(), options)
+            .await?
+            .message
+            .content
+            .to_flush()?;
 
         tracing::debug!("Flushed {}.", self.handle.name());
         Ok(())

@@ -1,13 +1,16 @@
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, PoisonError, atomic::AtomicBool};
 
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use smb_dtyp::SecurityDescriptor;
 use smb_dtyp::binrw_util::prelude::FileTime;
 use smb_fscc::*;
 use smb_msg::*;
+use tokio::sync::oneshot;
 
+use crate::clock::{RequestDeadline, within_request_deadline};
 use crate::{
     Error,
-    command::{CommandRequest, CommandResponse, ResponseOptions},
+    command::{CommandRequest, CommandResponse, CreateCleanup, ResponseOptions},
     connection::connection_info::ConnectionInfo,
     lease::OplockSlot,
     tree::TreeContext,
@@ -51,6 +54,7 @@ impl DurableOpenRequest {
 
 #[derive(Default)]
 pub struct FileCreateArgs {
+    pub(crate) request_deadline: Option<crate::clock::RequestDeadline>,
     pub disposition: CreateDisposition,
     pub attributes: FileAttributes,
     pub options: CreateOptions,
@@ -167,6 +171,18 @@ fn requested_oplock_level(create_args: &FileCreateArgs) -> OplockLevel {
     }
 }
 
+async fn complete_create<T>(
+    deadline: Option<&RequestDeadline>,
+    handoff: impl Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    within_request_deadline(deadline, handoff)
+        .await
+        .map_err(|error| match error {
+            Error::OperationTimeout(..) => Error::CreateHandleTimeout,
+            other => other,
+        })
+}
+
 fn validate_create_parent_epoch(
     captured: crate::runtime::ObjectToken,
     current: crate::runtime::ObjectToken,
@@ -193,7 +209,7 @@ impl Resource {
         conn_info: &Arc<ConnectionInfo>,
         share_type: ShareType,
         is_dfs: bool,
-    ) -> crate::Result<Resource> {
+    ) -> crate::Result<(Resource, CreateCleanup)> {
         let share_access = if share_type == ShareType::Disk {
             ShareAccessFlags::new()
                 .with_read(true)
@@ -267,20 +283,27 @@ impl Resource {
         );
         // Make sure to set DFS if required.
         msg.message.header.flags.set_dfs_operation(is_dfs);
+        msg.guard_create = true;
 
-        let share = upstream.current_share_object().await?;
-        let response = upstream
+        let deadline = create_args.request_deadline.as_ref();
+        let share = within_request_deadline(deadline, upstream.current_share_object()).await?;
+        let mut options = ResponseOptions::new().with_allow_async(true);
+        options.request_deadline = create_args.request_deadline.clone();
+        let mut response = upstream
             .execute_for_with_replay(
                 msg,
-                ResponseOptions::new().with_allow_async(true),
+                options,
                 share,
                 crate::runtime::ReplayPolicy::NeverReplay,
             )
             .await?
             .1;
 
-        validate_create_parent_epoch(share, upstream.current_share_object().await?)?;
-
+        let cleanup = std::mem::take(&mut response.create_cleanup);
+        validate_create_parent_epoch(
+            share,
+            complete_create(deadline, upstream.current_share_object()).await?,
+        )?;
         let response = response.message.content.to_create()?;
         tracing::debug!("Created file '{}', ({:?})", name, response.file_id);
 
@@ -290,12 +313,9 @@ impl Resource {
         let access = CreateContextResponseData::first_mxac(&response.create_contexts)
             .and_then(|r| r.maximal_access())
             .unwrap_or_else(|| {
-                    tracing::debug!(
-                        "No maximal access context found for file '{name}', using default (full access)."
-                    );
-                    FileAccessMask::from_bytes(u32::MAX.to_be_bytes())
-                }
-            );
+                tracing::debug!("No maximal access context for file '{name}', using full access");
+                FileAccessMask::from_bytes(u32::MAX.to_be_bytes())
+            });
 
         let durable_granted = if let Some(request) = create_args.durable_request {
             let response = CreateContextResponseData::first_dh2q(&response.create_contexts)
@@ -320,7 +340,11 @@ impl Resource {
         };
 
         // [`Resource::attach_lease_slot`] after this function returns.
-        let object = upstream.create_resource_object_for(share).await?;
+        let object = complete_create(
+            deadline,
+            upstream.create_resource_object_for(share, cleanup.object_slot()),
+        )
+        .await?;
         let oplock_slot = if matches!(
             response.oplock_level,
             OplockLevel::II | OplockLevel::Exclusive | OplockLevel::Batch
@@ -331,7 +355,11 @@ impl Resource {
                 upstream.clone(),
                 object,
             ));
-            upstream.register_oplock_slot(&slot).await;
+            complete_create(deadline, async {
+                upstream.register_oplock_slot(&slot).await;
+                Ok(())
+            })
+            .await?;
             Some(slot)
         } else {
             None
@@ -350,11 +378,11 @@ impl Resource {
         let handle = ResourceHandle {
             name: name.to_string(),
             context: upstream.clone(),
-            generation: arc_swap::ArcSwap::from_pointee(ResourceGeneration {
-                file_id: response.file_id,
+            generation: arc_swap::ArcSwap::from_pointee(ResourceGeneration::new(
+                response.file_id,
                 object,
                 share,
-            }),
+            )),
             open: AtomicBool::new(true),
             recovery: tokio::sync::Mutex::new(()),
             access,
@@ -379,7 +407,7 @@ impl Resource {
                 }
             }
         };
-        Ok(resource)
+        Ok((resource, cleanup))
     }
 
     /// Borrow the underlying [`ResourceHandle`] regardless of resource
@@ -425,11 +453,65 @@ struct ResourceGeneration {
     file_id: FileId,
     object: crate::runtime::ObjectToken,
     share: crate::runtime::ObjectToken,
+    retained_close: Mutex<Option<RetainedClose>>,
+}
+
+enum RetainedClose {
+    Ready(CreateCleanup),
+    Settling(BackgroundClose),
+}
+
+type BackgroundClose = Shared<BoxFuture<'static, BackgroundCloseResult>>;
+
+#[derive(Clone, Copy)]
+enum BackgroundCloseResult {
+    Confirmed,
+    Stale,
+    Unknown,
 }
 
 impl ResourceGeneration {
+    fn new(
+        file_id: FileId,
+        object: crate::runtime::ObjectToken,
+        share: crate::runtime::ObjectToken,
+    ) -> Self {
+        Self {
+            file_id,
+            object,
+            share,
+            retained_close: Mutex::new(None),
+        }
+    }
+
     fn belongs_to(&self, share: crate::runtime::ObjectToken) -> bool {
         self.share == share
+    }
+
+    fn begin_retained_close(&self, open: &AtomicBool) -> Option<BackgroundClose> {
+        let mut retained = self
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let settlement = match retained.take()? {
+            RetainedClose::Settling(settlement) => settlement,
+            RetainedClose::Ready(cleanup) => {
+                open.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (reply, result) = oneshot::channel();
+                cleanup.submit(Some(reply));
+                async move {
+                    match result.await {
+                        Ok(Ok(())) => BackgroundCloseResult::Confirmed,
+                        Ok(Err(Error::StaleObject)) => BackgroundCloseResult::Stale,
+                        _ => BackgroundCloseResult::Unknown,
+                    }
+                }
+                .boxed()
+                .shared()
+            }
+        };
+        *retained = Some(RetainedClose::Settling(settlement.clone()));
+        Some(settlement)
     }
 }
 
@@ -515,6 +597,15 @@ pub struct ResourceHandle {
 }
 
 impl ResourceHandle {
+    pub(crate) fn retain_close(&self, cleanup: CreateCleanup) {
+        *self
+            .generation
+            .load()
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(RetainedClose::Ready(cleanup));
+    }
+
     /// Returns the name of the resource.
     pub fn name(&self) -> &str {
         &self.name
@@ -613,12 +704,12 @@ impl ResourceHandle {
                         "Share changed during durable reconnect".into(),
                     ));
                 }
-                let object = self.context.create_resource_object_for(share).await?;
-                crate::Result::Ok(Some(ResourceGeneration {
-                    file_id: response.file_id,
+                let object = self.context.create_resource_object_for(share, None).await?;
+                crate::Result::Ok(Some(ResourceGeneration::new(
+                    response.file_id,
                     object,
                     share,
-                }))
+                )))
             };
             match crate::session::recovery_attempt::run_bounded_attempt(
                 clock.clone(),
@@ -749,14 +840,24 @@ impl ResourceHandle {
         data: T,
         cls: SetInfoClass,
         additional_info: AdditionalInfo,
+        request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<()>
     where
         T: Into<SetInfoData>,
     {
-        let data = data
-            .into()
-            .to_req(cls, self.file_id().await?, additional_info);
-        let response = self.send_receive(data.into()).await?;
+        let file_id = within_request_deadline(request_deadline.as_ref(), self.file_id()).await?;
+        let data = data.into().to_req(cls, file_id, additional_info);
+        let mut options = ResponseOptions::new();
+        options.request_deadline = request_deadline;
+        let response = self
+            .context
+            .execute_for(
+                CommandRequest::new(data.into()),
+                options,
+                self.generation.load().object,
+            )
+            .await?
+            .1;
         response.message.content.to_setinfo()?;
         Ok(())
     }
@@ -951,10 +1052,22 @@ impl ResourceHandle {
     where
         T: SetFileInfoValue,
     {
+        self.set_info_with_deadline(info, None).await
+    }
+
+    pub(crate) async fn set_info_with_deadline<T>(
+        &self,
+        info: T,
+        request_deadline: Option<RequestDeadline>,
+    ) -> crate::Result<()>
+    where
+        T: SetFileInfoValue,
+    {
         self.set_info_common(
             RawSetInfoData::from(info.into()),
             T::CLASS_ID.into(),
             Default::default(),
+            request_deadline,
         )
         .await
     }
@@ -972,6 +1085,7 @@ impl ResourceHandle {
             info,
             SetInfoClass::Security(Default::default()),
             additional_info,
+            None,
         )
         .await
     }
@@ -1001,6 +1115,16 @@ impl ResourceHandle {
     /// A `Result` indicating success or failure.
     #[tracing::instrument(level = "debug", skip_all, fields(name = %self.name))]
     pub async fn close(&self) -> crate::Result<()> {
+        // These tickets target their original tree. Retrying a wait must
+        // observe the same result even if that tree has since been retired.
+        let settlement = self.generation.load().begin_retained_close(&self.open);
+        if let Some(settlement) = settlement {
+            return match settlement.await {
+                BackgroundCloseResult::Confirmed => Ok(()),
+                BackgroundCloseResult::Stale => Err(Error::StaleObject),
+                BackgroundCloseResult::Unknown => Err(Error::OutcomeUnknown),
+            };
+        }
         self.ensure_current().await?;
         if !self.open.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::InvalidState("Resource is already closed".into()));
@@ -1013,17 +1137,6 @@ impl ResourceHandle {
         tracing::debug!("Closed");
 
         Ok(())
-    }
-
-    #[inline]
-    async fn send_receive(
-        &self,
-        msg: RequestContent,
-    ) -> crate::Result<crate::command::CommandResponse> {
-        self.ensure_current().await?;
-        self.context
-            .send_recv_for(msg, self.generation.load().object)
-            .await
     }
 
     #[inline]
@@ -1064,7 +1177,16 @@ impl Drop for ResourceHandle {
             return;
         }
 
-        tracing::debug!("Dropped an open resource; wire cleanup requires explicit async close");
+        if self
+            .generation
+            .load()
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            tracing::debug!("Dropped an open resource; wire cleanup requires explicit async close");
+        }
     }
 }
 
@@ -1074,6 +1196,26 @@ mod tests {
     use super::{DurableOpenRequest, FileCreateArgs, ResourceGeneration, validate_durable_request};
     use crate::runtime::{GenerationId, ObjectEffect, ObjectKind, ObjectRegistry};
     use smb_dtyp::Guid;
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_create_timeout_releases_the_abandoned_handle() {
+        use super::{CreateCleanup, Error, RequestDeadline, complete_create};
+        use std::time::{Duration, Instant};
+
+        let (release, released) = tokio::sync::oneshot::channel();
+        let mut cleanup = CreateCleanup::default();
+        cleanup.arm(move |_, _| release.send(()).unwrap());
+        let deadline = RequestDeadline::new(Instant::now() + Duration::from_secs(1));
+        assert!(deadline.claim());
+        let result = complete_create::<()>(Some(&deadline), async move {
+            let _cleanup = cleanup;
+            std::future::pending().await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::CreateHandleTimeout)));
+        assert!(!result.unwrap_err().outcome_unknown());
+        released.await.unwrap();
+    }
 
     #[test]
     fn file_create_args_default_has_no_lease() {
@@ -1105,11 +1247,7 @@ mod tests {
             .unwrap();
         let share = objects.create_child(session, ObjectKind::Share).unwrap();
         let object = objects.create_child(share, ObjectKind::Resource).unwrap();
-        let resource = ResourceGeneration {
-            file_id: Default::default(),
-            object,
-            share,
-        };
+        let resource = ResourceGeneration::new(Default::default(), object, share);
 
         objects.begin_recovery(session).unwrap();
         let ObjectEffect::ReplacementPublished {

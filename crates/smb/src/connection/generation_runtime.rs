@@ -1,12 +1,12 @@
 use crate::clock::{Clock, TokioClock};
+use crate::command::CreateObjectSlot;
 use crate::command::{CommandRequest, CommandResponse, CommandSubmission, ResponseOptions};
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::error::{NetworkFailure, TimedOutTask};
 use crate::runtime::{
-    GenerationExit, GenerationId, ObjectKind, ObjectToken, OperationResult, RequestKey,
-    ResponsePolicy, RuntimeConfig, RuntimeError, RuntimeHandle, TerminalOutcome, TypedOperation,
-    start_generation,
+    GenerationExit, GenerationId, ObjectKind, ObjectToken, OperationResult, ResponsePolicy,
+    RuntimeConfig, RuntimeError, RuntimeHandle, TerminalOutcome, TypedOperation, start_generation,
 };
 use crate::session::SessionAndChannel;
 use crate::{Error, Result};
@@ -35,9 +35,10 @@ impl GenerationRuntime {
         &self,
         parent: ObjectToken,
         kind: ObjectKind,
+        slot: Option<CreateObjectSlot>,
     ) -> Result<ObjectToken> {
         self.runtime
-            .create_object(parent, kind)
+            .create_object(parent, kind, slot)
             .await
             .map_err(|error| self.map_runtime_error(error))
     }
@@ -99,14 +100,23 @@ impl GenerationRuntime {
     }
 
     pub(crate) async fn stop(&self) -> Result<()> {
-        match self
+        let report = match self
             .runtime
             .close(self.clock.now().saturating_add(self.timeout))
             .await
         {
-            Ok(_) | Err(RuntimeError::Closed | RuntimeError::OwnerTerminated) => Ok(()),
-            Err(error) => Err(self.map_runtime_error(error)),
+            Ok(report) => report,
+            Err(RuntimeError::Closed | RuntimeError::OwnerTerminated) => {
+                self.runtime.exited().await.report
+            }
+            Err(error) => return Err(self.map_runtime_error(error)),
+        };
+        if report.failed_preparations > 0 {
+            return Err(Error::ClosePreparationFailed {
+                count: report.failed_preparations,
+            });
         }
+        Ok(())
     }
 
     pub(crate) async fn send_for(
@@ -124,7 +134,7 @@ impl GenerationRuntime {
             .await
             .map_err(|error| self.map_runtime_error(error))?;
         Ok(CommandSubmission::new(
-            submission.key.message_id,
+            submission.key,
             submission.request_raw,
         ))
     }
@@ -159,9 +169,13 @@ impl GenerationRuntime {
         let operation = TypedOperation::new(message, policy)
             .map_err(|error| Error::InvalidArgument(error.to_string()))?
             .with_dependency(dependency)
-            .with_replay_policy(replay);
+            .with_replay_policy(replay)
+            .with_request_deadline(options.request_deadline.clone());
         let timeout = options.timeout.unwrap_or(self.timeout);
-        let deadline = self.clock.now().saturating_add(timeout);
+        let deadline = options.request_deadline.as_ref().map_or_else(
+            || self.clock.now().saturating_add(timeout),
+            |deadline| self.clock.project(deadline.at),
+        );
         let ticket = self
             .runtime
             .submit_operation(operation, Some(deadline))
@@ -185,7 +199,7 @@ impl GenerationRuntime {
             completion.await
         }
         .map_err(|error| self.map_runtime_error(error))?;
-        let submission = CommandSubmission::new(result.key.message_id, result.request_raw);
+        let submission = CommandSubmission::new(result.key, result.request_raw);
         let response = result.response;
         if !options
             .status
@@ -204,12 +218,9 @@ impl GenerationRuntime {
     }
 
     pub(crate) async fn receive(&self, options: &ResponseOptions<'_>) -> Result<CommandResponse> {
-        if options.msg_id == u64::MAX {
-            return Err(Error::InvalidArgument(
-                "Message ID -1 is not valid for receive()".to_string(),
-            ));
-        }
-        let key = RequestKey::new(self.generation, options.msg_id);
+        let key = options.request_key.ok_or_else(|| {
+            Error::InvalidArgument("a submitted request is required for receive()".to_string())
+        })?;
         let wait = self.runtime.await_operation(key);
         tokio::pin!(wait);
         let result = if let Some(cancellation) = &options.async_cancel {
@@ -309,13 +320,16 @@ fn map_runtime_error_value(error: RuntimeError, timeout: std::time::Duration) ->
         RuntimeError::ControlBackpressure => Error::Backpressure("control"),
         RuntimeError::EventBackpressure => Error::Backpressure("event"),
         RuntimeError::Terminal(TerminalOutcome::GenerationLost) => Error::ConnectionStopped,
+        error @ RuntimeError::ReadLengthExceeded { .. } => Error::InvalidMessage(error.to_string()),
         RuntimeError::Object(_) => Error::StaleObject,
         // A closed generation alone establishes no network failure. The instance mapper
         // resolves its published cause; a missing owner remains an internal fault.
         RuntimeError::Closed | RuntimeError::Terminal(TerminalOutcome::GenerationClosed) => {
             Error::ConnectionClosed
         }
-        RuntimeError::OwnerTerminated => Error::RuntimeTerminated,
+        RuntimeError::OwnerTerminated | RuntimeError::PreparationWorkerFailed => {
+            Error::RuntimeTerminated
+        }
         other => Error::InvalidState(other.to_string()),
     }
 }

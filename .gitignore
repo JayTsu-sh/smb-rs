@@ -3,3 +3,4 @@
 .vscode
 *.pcap
 .idea
+__pycache__/

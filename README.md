@@ -57,6 +57,11 @@ async fn main() -> smb::Result<()> {
 
 Check out the [docs.rs](https://docs.rs/smb/latest/smb/index.html) for more information regarding usage.
 
+## Python
+
+The [Python client guide](python/README.md) covers wheel builds and the
+synchronous and asyncio APIs for NTLM-authenticated shares.
+
 ## Development
 
 To set up a development environment, you may use any supported rust version.

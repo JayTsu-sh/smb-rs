@@ -12,18 +12,23 @@ impl TransportUtils {
     /// - IPv6: `::1`, `[::1]:445`, `fe80::1%eth0`
     /// - Hostname: `server.local`, `server.local:445`
     pub fn parse_socket_address(endpoint: &str) -> super::error::Result<SocketAddr> {
+        Self::resolve_socket_addresses(endpoint).map(|addresses| addresses[0])
+    }
+
+    /// Resolves an endpoint in the resolver's preferred address order.
+    pub fn resolve_socket_addresses(endpoint: &str) -> super::error::Result<Vec<SocketAddr>> {
         // If it already parses as a SocketAddr (has port), use directly.
         if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-            return Ok(addr);
+            return Ok(vec![addr]);
         }
 
         // Try appending default port 0 with format appropriate for the address type.
         let with_port = if endpoint.starts_with('[') {
             // Bracketed IPv6 without port: [::1] → [::1]:0
             format!("{}:0", endpoint)
-        } else if endpoint.contains(':') && endpoint.contains('.') {
-            // Likely IPv4:port that failed to parse — return error
-            return Err(TransportError::InvalidAddress(endpoint.to_string()));
+        } else if endpoint.matches(':').count() == 1 {
+            // A DNS name or IPv4 address with an explicit port.
+            endpoint.to_owned()
         } else if endpoint.contains(':') {
             // Bare IPv6 address (no brackets, no port): ::1 → [::1]:0
             format!("[{}]:0", endpoint)
@@ -32,12 +37,14 @@ impl TransportUtils {
             format!("{}:0", endpoint)
         };
 
-        let mut socket_addrs = with_port
+        let socket_addrs = with_port
             .to_socket_addrs()
-            .map_err(|_| TransportError::InvalidAddress(endpoint.to_string()))?;
-        socket_addrs
-            .next()
-            .ok_or_else(|| TransportError::InvalidAddress(endpoint.to_string()))
+            .map_err(|_| TransportError::InvalidAddress(endpoint.to_string()))?
+            .collect::<Vec<_>>();
+        if socket_addrs.is_empty() {
+            return Err(TransportError::InvalidAddress(endpoint.to_string()));
+        }
+        Ok(socket_addrs)
     }
 }
 
@@ -58,6 +65,13 @@ mod tests {
         let addr = TransportUtils::parse_socket_address("192.168.1.1").unwrap();
         assert_eq!(addr.ip(), Ipv4Addr::new(192, 168, 1, 1));
         assert_eq!(addr.port(), 0);
+    }
+
+    #[test]
+    fn test_hostname_with_port() {
+        let addr = TransportUtils::parse_socket_address("localhost:1445").unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_eq!(addr.port(), 1445);
     }
 
     #[test]
