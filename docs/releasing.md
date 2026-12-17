@@ -7,24 +7,23 @@ publish. Never move or reuse a tag. Restrict version tag creation to trusted
 maintainers with a repository ruleset; environment tag filters alone do not
 prevent a writer from tagging a modified workflow.
 
-## First release (0.14.0)
+## Trusted Publishing only
 
-1. Check the [PyPI pending publisher](https://pypi.org/manage/account/publishing/):
+1. Check the [PyPI publisher](https://pypi.org/manage/project/smb-rs/settings/publishing/):
    project `smb-rs`, owner `JayTsu-sh`, repository `smb-rs`, workflow filename
    `release.yml`, environment `pypi`. No PyPI token is needed.
 2. In GitHub Settings → Environments check that `pypi` and `crates-io` allow
    only **tags** `v*.*.*`. Require approvals where available. Do not store a
    publishing secret at repository scope.
-3. Confirm the eight names in `scripts/registry.py` are available. New crates
-   cannot yet authorize a Trusted Publisher. Revoke exposed tokens. Generate
-   a fresh, short-lived crates.io token with permissions to publish new crates
-   and versions. In **crates-io** set the environment secret `CARGO_REGISTRY_TOKEN`
-   and environment variable `CRATE_BOOTSTRAP_TAG=v0.14.0`. No other tag may use
-   the bootstrap secret. Missing credentials do not stop the independent PyPI job.
-4. Follow the release checklist below. After publication, revoke the token,
-   remove both GitHub entries and configure Trusted Publishing on **each**
-   crate for `JayTsu-sh/smb-rs`, `release.yml`, environment `crates-io`.
-   Subsequent versions use OIDC only.
+3. Before tagging, verify the GitHub Trusted Publisher in crates.io Settings
+   on **each** of the eight crates in `scripts/registry.py`: owner `JayTsu-sh`,
+   repository `smb-rs`, filename `release.yml`, environment `crates-io`.
+   Do not leave the environment blank. The two registries publish independently;
+   a missing grant can leave a partial release. Never restore bootstrap secrets.
+   Revoke old tokens at https://crates.io/settings/tokens, not just in GitHub.
+4. Verify separate active rules for `refs/tags/v*.*.*`: administrators alone
+   can create tags; nobody can update or delete them. Review Dependabot changes
+   against upstream releases and keep external actions pinned to full SHAs.
 
 ## Release checklist
 
@@ -50,8 +49,8 @@ prevent a writer from tagging a modified workflow.
 
   ```sh
   git fetch origin main --tags
-  git tag -a v0.14.0 <reviewed-main-sha> -m 'smb-rs 0.14.0'
-  git push origin refs/tags/v0.14.0
+   git tag -a "${TAG:?new version required}" "${REVIEWED_SHA:?}" -m "smb-rs $TAG"
+   git push origin "refs/tags/$TAG"
   ```
 
 - Confirm the final verification job matched every registry SHA-256. To
