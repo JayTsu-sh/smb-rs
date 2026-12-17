@@ -38,6 +38,8 @@ impl MetadataOpenOptions {
 }
 
 impl Share {
+    /// Opens a path for metadata access. Returns [`Error::Backpressure`]
+    /// if the share's cleanup capacity is full.
     pub fn open_metadata<'a>(
         &'a self,
         path: &SharePath,
@@ -153,9 +155,76 @@ mod release_tests {
     use super::*;
     use crate::{
         SigningPolicy,
-        domain::{Credentials, DomainClient},
+        domain::{Credentials, DomainClient, FileOpenOptions, SecuritySelection},
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "requires the signed Samba fixture from python/tests/run-samba.sh"]
+    async fn background_cleanup_capacity_rejects_opens_until_a_slot_is_released() {
+        let address = std::env::var("SMB_TEST_LOW_CREDITS_ADDRESS").unwrap();
+        let user = std::env::var("SMB_TEST_USERNAME").unwrap();
+        let password = std::env::var("SMB_TEST_PASSWORD").unwrap();
+        let client = DomainClient::with_signing_policy(SigningPolicy::Required);
+        let session = client
+            .authenticate(&address, Credentials::ntlm(user, password))
+            .await
+            .unwrap();
+        let share = session.connect_share("files").await.unwrap();
+        let path = SharePath::new(format!("cleanup-{}", smb_dtyp::Guid::generate())).unwrap();
+        let creator = share
+            .open_file(&path, FileOpenOptions::create_new())
+            .await
+            .unwrap();
+        let options = FileOpenOptions::open_existing().with_background_cleanup();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            held.push(share.open_file(&path, options).await.unwrap());
+        }
+
+        // Bound the test, while leaving the public operations without deadlines.
+        let wait = Duration::from_secs(1);
+        let extra = tokio::time::timeout(wait, share.open_file(&path, options)).await;
+        let metadata = tokio::time::timeout(
+            wait,
+            share.open_metadata(&path, MetadataOpenOptions::default()),
+        )
+        .await;
+        let security = tokio::time::timeout(
+            wait,
+            share.query_security(&path, SecuritySelection::default()),
+        )
+        .await;
+
+        held.pop().unwrap().close().await.unwrap();
+        share
+            .open_file(&path, options)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        for file in held {
+            file.close().await.unwrap();
+        }
+        creator.delete().await.unwrap();
+        creator.close().await.unwrap();
+        share.close().await.unwrap();
+        client.close().await;
+
+        assert!(
+            matches!(extra, Ok(Err(Error::Backpressure(_)))),
+            "the 65th open must return Backpressure"
+        );
+        assert!(
+            matches!(metadata, Ok(Err(Error::Backpressure(_)))),
+            "metadata open must return Backpressure"
+        );
+        assert!(
+            matches!(security, Ok(Err(Error::Backpressure(_)))),
+            "security query must return Backpressure"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires the signed Samba fixture from python/tests/run-samba.sh"]

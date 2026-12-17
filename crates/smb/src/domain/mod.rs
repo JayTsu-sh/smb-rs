@@ -395,6 +395,7 @@ impl FileOpenOptions {
 
     /// For short-lived, non-durable handles, keep CLOSE running if the
     /// caller stops waiting. Dropping the handle also schedules cleanup.
+    /// Opening returns [`Error::Backpressure`] if the share's cleanup capacity is full.
     pub const fn with_background_cleanup(mut self) -> Self {
         self.background_cleanup = true;
         self
@@ -489,6 +490,7 @@ impl DirectoryOpenOptions {
 
     /// For short-lived handles, keep CLOSE running if the caller stops
     /// waiting. Dropping the handle also schedules cleanup.
+    /// Opening returns [`Error::Backpressure`] if the share's cleanup capacity is full.
     pub const fn with_background_cleanup(mut self) -> Self {
         self.background_cleanup = true;
         self

@@ -559,7 +559,15 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
     async def test_unsettled_temporary_close_retires_connection(self):
-        await self._check_temporary_close("unlink", 17, 0, expect_disconnect=True)
+        for operation, command, status in (
+            ("stat", 16, 0),
+            ("listdir", 14, 0x80000006),  # STATUS_NO_MORE_FILES
+            ("unlink", 17, 0),
+        ):
+            with self.subTest(operation=operation):
+                await self._check_temporary_close(
+                    operation, command, status, expect_disconnect=True
+                )
 
     async def _check_temporary_close(
         self, operation, command, status, *, expect_disconnect=False
@@ -645,18 +653,23 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(expired.exception.operation_completed)
                         if operation == "unlink":
                             self.assertTrue(expired.exception.outcome_unknown)
-                        self.assertFalse(
-                            any(
+
+                        def temporary_close_sent():
+                            return any(
                                 data[72:88] == file_id
                                 for data in smb_frames(traffic, "request", 6)
                             )
-                        )
+
+                        self.assertFalse(temporary_close_sent())
                         if expect_disconnect:
+                            # Keep Credits withheld past the runtime's 10-second
+                            # CLOSE deadline, even after the caller has timed out.
                             retired, _ = await asyncio.wait(accepted, timeout=12)
                             self.assertTrue(
                                 retired,
                                 "cleanup expired with the connection still open",
                             )
+                            self.assertFalse(temporary_close_sent())
                             return
                         release_opens.set()
                         await asyncio.gather(*opens, return_exceptions=True)
@@ -677,7 +690,7 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         try:
                             await client.close()
                         except SmbCloseError:
-                            if operation != "unlink":
+                            if operation != "unlink" and not expect_disconnect:
                                 raise
             finally:
                 owned.remove(observer)

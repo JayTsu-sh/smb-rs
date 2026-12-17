@@ -19,7 +19,7 @@ use smb_fscc::{
 };
 use smb_msg::{AdditionalInfo, CreateOptions, NotifyFilter, SrvEnumerateSnapshotsRequest, Status};
 use sspi::{AuthIdentity, Secret, Username};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
@@ -359,13 +359,17 @@ impl ResourceCleanup {
         }
     }
 
-    async fn reserve(&self) -> crate::Result<ReleaseReservation> {
+    fn try_reserve(&self) -> crate::Result<ReleaseReservation> {
+        // Open handles can hold reservations until the caller closes them.
+        // Waiting here could block that caller before it can close any handle.
         let slot = self
             .slots
             .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::ConnectionClosed)?;
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::NoPermits => Error::Backpressure("resource cleanup"),
+                TryAcquireError::Closed => Error::ConnectionClosed,
+            })?;
         Ok(ReleaseReservation {
             sender: self.releases.clone(),
             slot,
@@ -424,7 +428,7 @@ impl RuntimeShare {
         path: &str,
         args: &FileCreateArgs,
     ) -> crate::Result<ResourceGuard> {
-        let release = self.resource_cleanup.reserve().await?;
+        let release = self.resource_cleanup.try_reserve()?;
         let resource = self.inner.create_guarded(path, args).await?;
         Ok(ResourceGuard::new(resource, release))
     }
@@ -507,7 +511,7 @@ impl RuntimeShare {
         path: &str,
         dacl: bool,
     ) -> crate::Result<SecurityDescriptor> {
-        let release = self.resource_cleanup.reserve().await?;
+        let release = self.resource_cleanup.try_reserve()?;
         let resource = ResourceGuard::new(
             self.open_security_handle(path, true, false, None).await?,
             release,
@@ -529,7 +533,7 @@ impl RuntimeShare {
         descriptor: SecurityDescriptor,
         dacl: bool,
     ) -> crate::Result<()> {
-        let release = self.resource_cleanup.reserve().await?;
+        let release = self.resource_cleanup.try_reserve()?;
         let resource = ResourceGuard::new(
             self.open_security_handle(path, false, dacl, None).await?,
             release,
@@ -1502,7 +1506,7 @@ mod release_tests {
     #[tokio::test]
     async fn cleanup_shutdown_does_not_wait_for_unsubmitted_reservation() {
         let cleanup = ResourceCleanup::new();
-        let parked = cleanup.reserve().await.unwrap();
+        let parked = cleanup.try_reserve().unwrap();
         let result =
             tokio::time::timeout(Duration::from_millis(100), cleanup.close_and_wait()).await;
         drop(parked);
@@ -1510,13 +1514,17 @@ mod release_tests {
             result.is_ok(),
             "a parked reservation blocked cleanup shutdown"
         );
+        assert!(matches!(
+            cleanup.try_reserve(),
+            Err(Error::ConnectionClosed)
+        ));
     }
 
     #[tokio::test]
     async fn cleanup_shutdown_drains_releases_already_submitted() {
         let cleanup = ResourceCleanup::new();
-        let parked = cleanup.reserve().await.unwrap();
-        let submitted = cleanup.reserve().await.unwrap();
+        let parked = cleanup.try_reserve().unwrap();
+        let submitted = cleanup.try_reserve().unwrap();
         let mut ticket = CreateCleanup::default();
         let (started, worker_started) = oneshot::channel();
         ticket.arm(move |_, reply| started.send(reply.unwrap()).unwrap());
