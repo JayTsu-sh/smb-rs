@@ -1,5 +1,6 @@
 [package]
-name = "smb"
+name = "smb-rs"
+homepage.workspace = true
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +11,9 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
+
+[lib]
+name = "smb"
 
 [dependencies]
 smb-msg = { workspace = true }

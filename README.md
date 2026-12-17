@@ -1,8 +1,12 @@
 # smb-rs: The SMB2 Client in Rust
 
-[![Build](https://github.com/afiffon/smb-rs/actions/workflows/build.yml/badge.svg)](https://github.com/afiffon/smb-rs/actions/workflows/build.yml)
-[![Crates.io](https://img.shields.io/crates/v/smb)](https://crates.io/crates/smb)
-[![docs.rs](https://img.shields.io/docsrs/smb/latest?link=https%3A%2F%2Fdocs.rs%2Fsmb%2Flatest%2Fsmb%2Findex.html)](https://docs.rs/smb/latest/smb/index.html)
+[![Build](https://github.com/JayTsu-sh/smb-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/JayTsu-sh/smb-rs/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/smb-rs)](https://crates.io/crates/smb-rs)
+[![PyPI](https://img.shields.io/pypi/v/smb-rs)](https://pypi.org/project/smb-rs/)
+
+This is the MIT-licensed [JayTsu-sh fork](https://github.com/JayTsu-sh/smb-rs)
+of [afiffon/smb-rs](https://github.com/afiffon/smb-rs). Its Rust package is
+`smb-rs`, distinct from the upstream `smb` package. The library import remains `smb`.
 
 This project is the first rust implementation of
 [SMB2 & 3](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/5606ad47-5ee0-437a-817e-70c366052962) client --
@@ -15,7 +19,7 @@ RustCrypto backend and does not depend on OpenSSL or AES-NI.
 
 ## Getting started
 
-Add the `smb` crate to an asynchronous Rust application and use the public
+Run `cargo add smb-rs` in an asynchronous Rust application and use the public
 `Client -> Session -> Share -> File / Directory / Pipe` object hierarchy.
 
 ## Features
@@ -55,14 +59,17 @@ async fn main() -> smb::Result<()> {
 }
 ```
 
-Check out the [docs.rs](https://docs.rs/smb/latest/smb/index.html) for more information regarding usage.
+See [docs.rs](https://docs.rs/smb-rs/latest/smb/) for the Rust API.
 
 ## Python
 
+Install with `python -m pip install smb-rs` and import `smb_rs`.
 The [Python client guide](python/README.md) covers wheel builds and the
 synchronous and asyncio APIs for NTLM-authenticated shares.
 
 ## Development
+
+Maintainers: see the [release guide](docs/releasing.md) for validation and publishing.
 
 To set up a development environment, you may use any supported rust version.
 

@@ -2,20 +2,20 @@
   "current_wave": "W6",
   "crate_rules": [
     {
-      "name": "smb-msg",
-      "forbidden_dependencies": ["smb", "smb-transport"],
+      "name": "smb-rs-msg",
+      "forbidden_dependencies": ["smb-rs", "smb-rs-transport"],
       "owner_wave": "W1",
       "activation": "activated"
     },
     {
-      "name": "smb-transport",
-      "forbidden_dependencies": ["smb"],
+      "name": "smb-rs-transport",
+      "forbidden_dependencies": ["smb-rs"],
       "owner_wave": "W1",
       "activation": "activated"
     },
     {
-      "name": "smb-rpc",
-      "forbidden_dependencies": ["smb"],
+      "name": "smb-rs-rpc",
+      "forbidden_dependencies": ["smb-rs"],
       "owner_wave": "W1",
       "activation": "activated"
     }

@@ -6,28 +6,29 @@ resolver = "2"
 edition = "2024"
 rust-version = "1.89.0"
 license = "MIT"
-description = "A Pure Rust SMB Client implementation"
-homepage = "https://github.com/afiffon/smb-rs"
-repository = "https://github.com/afiffon/smb-rs"
-authors = ["Aviv N <avivnaaman04@gmail.com>"]
+description = "Pure Rust SMB client, forked from afiffon/smb-rs"
+homepage = "https://github.com/JayTsu-sh/smb-rs"
+repository = "https://github.com/JayTsu-sh/smb-rs"
+authors = ["Aviv N <avivnaaman04@gmail.com>", "JayTsu-sh"]
 keywords = ["smb", "network", "file-sharing", "windows"]
 categories = ["network-programming", "parsing", "filesystem"]
 readme = "README.md"
 version = "0.14.0"
 
 [workspace.dependencies]
-# Crates in this workspace
-smb = { path = "crates/smb", version = "=0.14.0", default-features = false }
-smb-tests = { path = "crates/smb-tests", version = "=0.14.0" }
-smb-msg = { path = "crates/smb-msg", version = "=0.14.0", default-features = false, features = [
+# Keep Rust imports stable while publishing under the fork's package names.
+smb = { package = "smb-rs", path = "crates/smb", version = "=0.14.0", default-features = false }
+# Path-only dev dependencies are omitted from published manifests.
+smb-tests = { path = "crates/smb-tests" }
+smb-msg = { package = "smb-rs-msg", path = "crates/smb-msg", version = "=0.14.0", default-features = false, features = [
     "client",
 ] }
-smb-msg-derive = { path = "crates/smb-msg-derive", version = "=0.14.0" }
-smb-dtyp = { path = "crates/smb-dtyp", version = "=0.14.0" }
-smb-dtyp-derive = { path = "crates/smb-dtyp-derive", version = "=0.14.0" }
-smb-rpc = { path = "crates/smb-rpc", version = "=0.14.0" }
-smb-fscc = { path = "crates/smb-fscc", version = "=0.14.0" }
-smb-transport = { path = "crates/smb-transport", version = "=0.14.0", default-features = false }
+smb-msg-derive = { package = "smb-rs-msg-derive", path = "crates/smb-msg-derive", version = "=0.14.0" }
+smb-dtyp = { package = "smb-rs-dtyp", path = "crates/smb-dtyp", version = "=0.14.0" }
+smb-dtyp-derive = { package = "smb-rs-dtyp-derive", path = "crates/smb-dtyp-derive", version = "=0.14.0" }
+smb-rpc = { package = "smb-rs-rpc", path = "crates/smb-rpc", version = "=0.14.0" }
+smb-fscc = { package = "smb-rs-fscc", path = "crates/smb-fscc", version = "=0.14.0" }
+smb-transport = { package = "smb-rs-transport", path = "crates/smb-transport", version = "=0.14.0", default-features = false }
 
 # Binary encoding/decoding
 binrw = "0.15.0"

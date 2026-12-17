@@ -1,5 +1,6 @@
 [package]
-name = "smb-transport"
+name = "smb-rs-transport"
+homepage.workspace = true
 description = "SMB Transport implementations for `smb-rs`"
 readme = "README.md"
 version.workspace = true
@@ -10,6 +11,9 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "smb_transport"
 
 [dependencies]
 smb-dtyp = { workspace = true }

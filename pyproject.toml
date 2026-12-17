@@ -10,13 +10,22 @@ requires-python = ">=3.11"
 readme = { file = "python/README.md", content-type = "text/markdown" }
 license = { file = "LICENSE" }
 classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: POSIX :: Linux",
     "Typing :: Typed",
 ]
+
+[project.urls]
+Repository = "https://github.com/JayTsu-sh/smb-rs"
+Documentation = "https://github.com/JayTsu-sh/smb-rs/blob/main/python/README.md"
+Issues = "https://github.com/JayTsu-sh/smb-rs/issues"
 
 [tool.maturin]
 manifest-path = "crates/smb-python/Cargo.toml"
 features = ["extension-module"]
 module-name = "smb_rs._native"
 python-source = "python"
+include = [{ path = "python/README.md", format = "sdist" }]

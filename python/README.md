@@ -3,6 +3,11 @@
 Connect directly to an SMB 2 or SMB 3 share from CPython 3.11+ on Linux x86_64
 (glibc). The client uses named NTLM authentication with signing or encryption.
 
+Install with `python -m pip install smb-rs`. This package is built from the
+[JayTsu-sh fork](https://github.com/JayTsu-sh/smb-rs) of
+[afiffon/smb-rs](https://github.com/afiffon/smb-rs). Set `user` and `password`
+to your account credentials before running the example.
+
 ```python
 from smb_rs import Client
 

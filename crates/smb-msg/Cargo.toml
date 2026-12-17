@@ -1,5 +1,6 @@
 [package]
-name = "smb-msg"
+name = "smb-rs-msg"
+homepage.workspace = true
 readme = "README.md"
 description = "SMB Messages and structures for `smb-rs`"
 version.workspace = true
@@ -19,6 +20,9 @@ default = ["both"]
 client = []
 server = []
 both = ["client", "server"]
+
+[lib]
+name = "smb_msg"
 
 [dependencies]
 smb-dtyp = { workspace = true }
