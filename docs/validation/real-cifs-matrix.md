@@ -66,7 +66,7 @@ plane and an isolated resource manifest.
 Run one profile only after exporting its controlled descriptors:
 
 ```text
-cargo test -p smb --features real-server-tests --test real_cifs_matrix -- --ignored real_cifs_matrix_fas_ntfs
+cargo test -p smb-rs --features real-server-tests --test real_cifs_matrix -- --ignored real_cifs_matrix_fas_ntfs
 ```
 
 ## Latest controlled execution

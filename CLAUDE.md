@@ -10,9 +10,9 @@ cargo build
 cargo build --all-features
 
 # Tests
-cargo test -p smb --lib                  # smb unit tests
-cargo test -p smb-msg                    # message tests
-cargo test -p smb-transport              # transport tests
+cargo test -p smb-rs --lib               # smb unit tests
+cargo test -p smb-rs-msg                 # message tests
+cargo test -p smb-rs-transport           # transport tests
 cargo test --workspace                   # all (integration tests need server)
 
 # Code quality

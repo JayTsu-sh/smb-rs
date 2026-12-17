@@ -1,6 +1,7 @@
 [package]
-name = "smb-msg-derive"
-description = "Derive macros for smb-msg"
+name = "smb-rs-msg-derive"
+homepage.workspace = true
+description = "Derive macros for smb-rs-msg"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -12,6 +13,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [lib]
+name = "smb_msg_derive"
 proc-macro = true
 
 [dependencies]

@@ -2153,7 +2153,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
-name = "smb"
+name = "smb-python"
+version = "0.14.0"
+dependencies = [
+ "bytes",
+ "pyo3",
+ "smb-rs",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "smb-rs"
 version = "0.14.0"
 dependencies = [
  "aead",
@@ -2182,12 +2193,12 @@ dependencies = [
  "serial_test",
  "sha2",
  "siphasher",
- "smb-dtyp",
- "smb-fscc",
- "smb-msg",
- "smb-rpc",
+ "smb-rs-dtyp",
+ "smb-rs-fscc",
+ "smb-rs-msg",
+ "smb-rs-rpc",
+ "smb-rs-transport",
  "smb-tests",
- "smb-transport",
  "sspi",
  "temp-env",
  "test-log",
@@ -2202,20 +2213,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "smb-dtyp"
+name = "smb-rs-dtyp"
 version = "0.14.0"
 dependencies = [
  "binrw",
  "modular-bitfield",
  "pastey",
  "rand 0.8.8",
- "smb-dtyp-derive",
+ "smb-rs-dtyp-derive",
  "smb-tests",
  "time",
 ]
 
 [[package]]
-name = "smb-dtyp-derive"
+name = "smb-rs-dtyp-derive"
 version = "0.14.0"
 dependencies = [
  "proc-macro2",
@@ -2224,21 +2235,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "smb-fscc"
+name = "smb-rs-fscc"
 version = "0.14.0"
 dependencies = [
  "binrw",
  "const_format",
  "modular-bitfield",
  "pastey",
- "smb-dtyp",
+ "smb-rs-dtyp",
  "smb-tests",
  "thiserror",
  "time",
 ]
 
 [[package]]
-name = "smb-msg"
+name = "smb-rs-msg"
 version = "0.14.0"
 dependencies = [
  "binrw",
@@ -2246,16 +2257,16 @@ dependencies = [
  "const_format",
  "modular-bitfield",
  "pastey",
- "smb-dtyp",
- "smb-fscc",
- "smb-msg-derive",
+ "smb-rs-dtyp",
+ "smb-rs-fscc",
+ "smb-rs-msg-derive",
  "smb-tests",
  "thiserror",
  "time",
 ]
 
 [[package]]
-name = "smb-msg-derive"
+name = "smb-rs-msg-derive"
 version = "0.14.0"
 dependencies = [
  "proc-macro2",
@@ -2264,27 +2275,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "smb-python"
+name = "smb-rs-rpc"
 version = "0.14.0"
 dependencies = [
- "bytes",
- "pyo3",
- "smb",
+ "binrw",
+ "modular-bitfield",
+ "pastey",
+ "smb-rs-dtyp",
+ "smb-tests",
  "thiserror",
+ "time",
+]
+
+[[package]]
+name = "smb-rs-transport"
+version = "0.14.0"
+dependencies = [
+ "binrw",
+ "bytes",
+ "futures-core",
+ "futures-util",
+ "modular-bitfield",
+ "pastey",
+ "smb-rs-dtyp",
+ "smb-tests",
+ "thiserror",
+ "time",
  "tokio",
-]
-
-[[package]]
-name = "smb-rpc"
-version = "0.14.0"
-dependencies = [
- "binrw",
- "modular-bitfield",
- "pastey",
- "smb-dtyp",
- "smb-tests",
- "thiserror",
- "time",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2299,29 +2318,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smb-msg",
+ "smb-rs-msg",
  "syn 2.0.111",
  "tokio",
  "zeroize",
-]
-
-[[package]]
-name = "smb-transport"
-version = "0.14.0"
-dependencies = [
- "binrw",
- "bytes",
- "futures-core",
- "futures-util",
- "modular-bitfield",
- "pastey",
- "smb-dtyp",
- "smb-tests",
- "thiserror",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

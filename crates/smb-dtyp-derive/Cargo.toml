@@ -1,6 +1,7 @@
 [package]
-name = "smb-dtyp-derive"
-description = "Derive macros for smb-dtyp, and general smb* crates."
+name = "smb-rs-dtyp-derive"
+homepage.workspace = true
+description = "Derive macros for smb-rs-dtyp and related smb-rs crates"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -12,6 +13,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [lib]
+name = "smb_dtyp_derive"
 proc-macro = true
 
 [dependencies]

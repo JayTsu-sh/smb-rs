@@ -1,0 +1,139 @@
+name: Publish immutable release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+concurrency: smb-registry-publication
+
+jobs:
+  guard:
+    if: github.repository == 'JayTsu-sh/smb-rs'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a main-line commit and exact stable version
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          python3 -B scripts/release.py version --tag "$GITHUB_REF_NAME"
+
+  validate:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+
+  audit:
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  preflight:
+    needs: [validate, audit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      python: ${{ steps.check.outputs.publish_pypi }}
+      rust: ${{ steps.check.outputs.publish_crate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: immutable-release
+          path: dist
+      - name: Check package hashes and registry state
+        id: check
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          python3 -B scripts/registry.py check --version "${GITHUB_REF_NAME#v}" --artifacts dist
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/*.crate
+
+  publish-pypi:
+    needs: preflight
+    if: needs.preflight.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: immutable-release
+          path: dist
+      - run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          mkdir python-dist
+          cp dist/*.whl dist/*.tar.gz python-dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: python-dist/
+
+  publish-crates:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: immutable-release
+          path: dist
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - name: Obtain short-lived crates.io credentials
+        if: vars.CRATE_BOOTSTRAP_TAG != github.ref_name || github.ref_name != 'v0.14.0'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish using Trusted Publishing
+        if: vars.CRATE_BOOTSTRAP_TAG != github.ref_name || github.ref_name != 'v0.14.0'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: python3 -B scripts/registry.py publish-crates --version "${GITHUB_REF_NAME#v}" --artifacts dist
+      - name: Bootstrap new crate names (explicit first tag only)
+        if: vars.CRATE_BOOTSTRAP_TAG == github.ref_name && github.ref_name == 'v0.14.0'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: python3 -B scripts/registry.py publish-crates --version "${GITHUB_REF_NAME#v}" --artifacts dist
+
+  verify:
+    needs: [preflight, publish-pypi, publish-crates]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+          !contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: immutable-release
+          path: dist
+      - run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          python3 -B scripts/registry.py verify --version "${GITHUB_REF_NAME#v}" --artifacts dist

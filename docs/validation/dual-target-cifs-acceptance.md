@@ -40,8 +40,8 @@ To validate valid authentication and file I/O without attempting an incorrect
 password, run the profile-specific positive test:
 
 ```text
-cargo test -p smb --features real-server-tests --test dual_target_cifs -- --ignored cifs_positive_dxn_ad
-cargo test -p smb --features real-server-tests --test dual_target_cifs -- --ignored cifs_positive_fas_local
+cargo test -p smb-rs --features real-server-tests --test dual_target_cifs -- --ignored cifs_positive_dxn_ad
+cargo test -p smb-rs --features real-server-tests --test dual_target_cifs -- --ignored cifs_positive_fas_local
 ```
 
 Those tests authenticate with the valid profile identity, connect the share,
@@ -64,8 +64,8 @@ perform one wrong-password SessionSetup probe. They require the two additional
 profile variables `REJECT_PASSWORD_FD` and `ACCOUNT_LOCKOUT_ATTESTED=yes`:
 
 ```text
-cargo test -p smb --features real-server-tests --test dual_target_cifs -- --ignored cifs_acceptance_dxn_ad
-cargo test -p smb --features real-server-tests --test dual_target_cifs -- --ignored cifs_acceptance_fas_local
+cargo test -p smb-rs --features real-server-tests --test dual_target_cifs -- --ignored cifs_acceptance_dxn_ad
+cargo test -p smb-rs --features real-server-tests --test dual_target_cifs -- --ignored cifs_acceptance_fas_local
 ```
 
 ## Aggregate result

@@ -198,13 +198,13 @@ fn overdue_gate_and_expired_temporary_adapter_fail() {
 fn forbidden_crate_dependency_fails_from_metadata_graph() {
     let fixture = Fixture::new();
     let graph = BTreeMap::from([(
-        "smb-msg".to_string(),
-        BTreeSet::from(["smb".to_string(), "smb-dtyp".to_string()]),
+        "smb-rs-msg".to_string(),
+        BTreeSet::from(["smb-rs".to_string(), "smb-rs-dtyp".to_string()]),
     )]);
     let rules = ArchitectureRules {
         crate_rules: vec![CrateRule {
-            name: "smb-msg".to_string(),
-            forbidden_dependencies: vec!["smb".to_string()],
+            name: "smb-rs-msg".to_string(),
+            forbidden_dependencies: vec!["smb-rs".to_string()],
             owner_wave: Wave::W1,
             activation: Activation::Activated,
         }],

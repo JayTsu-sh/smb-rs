@@ -1,5 +1,6 @@
 [package]
 name = "smb-tests"
+publish = false
 description = "Test utilities for smb"
 readme = "README.md"
 version.workspace = true
