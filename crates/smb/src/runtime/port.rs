@@ -18,7 +18,7 @@ use smb_fscc::{
     FileRenameInformation, FileStandardInformation, NotifyAction,
 };
 use smb_msg::{AdditionalInfo, CreateOptions, NotifyFilter, SrvEnumerateSnapshotsRequest, Status};
-use sspi::{AuthIdentity, Secret, Username};
+use sspi::{AuthIdentity, Username};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
@@ -60,7 +60,7 @@ impl SessionCredentialProvider for RefreshingCredentialAdapter {
             Ok(AuthIdentity {
                 username: Username::parse(credentials.username.as_str())
                     .map_err(|error| Error::SspiError(error.into()))?,
-                password: Secret::from(credentials.password.to_string()),
+                password: credentials.password.to_string().into(),
             })
         })
     }
@@ -147,7 +147,7 @@ impl RuntimeClient {
         let connection = self.inner.connect(server).await?;
         let identity = AuthIdentity {
             username: Username::parse(username).map_err(|error| Error::SspiError(error.into()))?,
-            password: Secret::from(password),
+            password: password.into(),
         };
         let session = connection.authenticate(identity).await?;
         Ok(RuntimeSession {

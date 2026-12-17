@@ -4,6 +4,7 @@ use crate::Error;
 use crate::connection::AuthMethodsConfig;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::session::gss::GssState;
+use secrecy::ExposeSecret;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse,
     DataRepresentation, InitializeSecurityContextResult, Negotiate, SecurityBuffer, Sspi,
@@ -181,9 +182,12 @@ impl GssState for Authenticator {
     fn session_key(&self) -> crate::Result<[u8; 16]> {
         // Use the first 16 bytes of the session key.
         let key_info = self.ssp.query_context_session_key()?;
-        let k = &key_info.session_key.as_ref()[..16];
-        k.try_into()
-            .map_err(|_| Error::InvalidState("Session key is shorter than 16 bytes.".to_string()))
+        key_info
+            .session_key
+            .expose_secret()
+            .first_chunk::<16>()
+            .copied()
+            .ok_or_else(|| Error::InvalidState("Session key is shorter than 16 bytes.".to_string()))
     }
 
     async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
