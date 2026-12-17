@@ -35,9 +35,12 @@ prevent a writer from tagging a modified workflow.
   ```sh
   python -B -m unittest discover -s scripts -t . -v
   python -B scripts/release.py version --tag v0.14.0
+  cargo audit  # install with: cargo install cargo-audit --locked
   cargo package --locked --workspace --exclude smb-tests --exclude smb-python
   ```
 
+- Resolve RustSec findings **before tagging**. The tag workflow blocks both
+  registries on a failing `cargo audit`, even when PR CI is green.
 - Wait for CI on the intended main commit. Inspect `immutable-release`: eight
   `.crate` files, one Linux x86_64 cp311-abi3 wheel, one sdist and `SHA256SUMS`.
   CI tests the wheel on Python 3.11 and 3.12 and a clean sdist install on 3.12

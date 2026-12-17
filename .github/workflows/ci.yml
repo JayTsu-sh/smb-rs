@@ -100,5 +100,5 @@ jobs:
           bash python/tests/run-samba.sh "$RUNNER_TEMP/smb-wheel/bin/python"
 
   release-validation:
-    needs: [quality, python-samba]
+    needs: python-wheel
     uses: ./.github/workflows/release-validation.yml
