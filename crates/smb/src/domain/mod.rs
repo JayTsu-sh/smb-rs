@@ -39,8 +39,9 @@ use zeroize::Zeroizing;
 use crate::{
     Error,
     runtime::port::{
-        DirectoryAccess, FileAccess, OpenMode, RuntimeClient, RuntimeCredentialProvider,
-        RuntimeCredentials, RuntimeFile, RuntimeResource, RuntimeSession, RuntimeShare,
+        BackgroundCleanup, DirectoryAccess, FileAccess, OpenMode, RuntimeClient,
+        RuntimeCredentialProvider, RuntimeCredentials, RuntimeFile, RuntimeResource,
+        RuntimeSession, RuntimeShare,
     },
 };
 
@@ -290,7 +291,7 @@ pub struct FileOpenOptions {
     mode: OpenMode,
     access: FileAccess,
     persistent_timeout_millis: Option<u32>,
-    background_cleanup: bool,
+    background_cleanup: BackgroundCleanup,
 }
 
 /// A validated server Previous Versions token.
@@ -389,7 +390,7 @@ impl FileOpenOptions {
                 write_attributes: false,
             },
             persistent_timeout_millis: None,
-            background_cleanup: false,
+            background_cleanup: BackgroundCleanup::Disabled,
         }
     }
 
@@ -397,7 +398,14 @@ impl FileOpenOptions {
     /// caller stops waiting. Dropping the handle also schedules cleanup.
     /// Opening returns [`Error::Backpressure`] if the share's cleanup capacity is full.
     pub const fn with_background_cleanup(mut self) -> Self {
-        self.background_cleanup = true;
+        self.background_cleanup = BackgroundCleanup::ReserveOnOpen;
+        self
+    }
+
+    /// Retains cleanup for a non-durable file, reserving cleanup capacity
+    /// when it closes. On saturation the connection keeps cleanup ownership.
+    pub const fn with_cleanup_on_close(mut self) -> Self {
+        self.background_cleanup = BackgroundCleanup::ReserveOnClose;
         self
     }
 

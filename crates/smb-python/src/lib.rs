@@ -174,7 +174,7 @@ impl NativeClient {
         };
         operation.admit(&self.admission, None, None)?;
         let file = run(py, async {
-            let open = self.share.open_file(&path, options);
+            let open = self.share.open_file(&path, options.with_cleanup_on_close());
             if mode == "x" {
                 mutation(open, limit).await
             } else {

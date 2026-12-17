@@ -1,10 +1,88 @@
-use super::{Credentials, DomainClient, FileOpenOptions, SharePath};
+use super::{CloseOutcome, Credentials, DomainClient, FileOpenOptions, SharePath};
 use crate::{Error, SigningPolicy, error::NetworkFailure};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+
+#[tokio::test]
+#[ignore = "requires the signed Samba fixture from python/tests/run-samba.sh"]
+async fn close_can_be_awaited_again_after_a_background_close_times_out() {
+    let address = std::env::var("SMB_TEST_LOW_CREDITS_ADDRESS").unwrap();
+    let user = std::env::var("SMB_TEST_USERNAME").unwrap();
+    let password = std::env::var("SMB_TEST_PASSWORD").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let (seen, pending) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let (mut downstream, _) = listener.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(address).await.unwrap();
+        let (mut client_read, mut client_write) = downstream.split();
+        let (mut server_read, mut server_write) = upstream.split();
+        tokio::select! {
+            _ = tokio::io::copy(&mut client_read, &mut server_write) => {}
+            _ = async {
+                loop {
+                    let length = server_read.read_u32().await.unwrap();
+                    let mut frame = vec![0; length as usize];
+                    server_read.read_exact(&mut frame).await.unwrap();
+                    if frame.starts_with(b"\xfeSMB")
+                        && frame.get(12..14) == Some(&(smb_msg::Command::Close as u16).to_le_bytes())
+                        && frame.get(8..12) == Some(&[0; 4])
+                    {
+                        seen.send(()).unwrap();
+                        released.await.unwrap();
+                        client_write.write_u32(length).await.unwrap();
+                        client_write.write_all(&frame).await.unwrap();
+                        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                        break;
+                    }
+                    client_write.write_u32(length).await.unwrap();
+                    client_write.write_all(&frame).await.unwrap();
+                }
+            } => {}
+        }
+    });
+    let client = DomainClient::with_signing_policy(SigningPolicy::Required);
+    let session = client
+        .authenticate(&endpoint, Credentials::ntlm(user, password))
+        .await
+        .unwrap();
+    let share = session.connect_share("files").await.unwrap();
+    let path = SharePath::new(format!("close-{}", smb_dtyp::Guid::generate())).unwrap();
+    let file = share
+        .open_file(
+            &path,
+            FileOpenOptions::create_new().with_background_cleanup(),
+        )
+        .await
+        .unwrap();
+    file.delete().await.unwrap();
+
+    let (first, seen) = tokio::join!(
+        file.close().timeout(Duration::from_secs(1)),
+        tokio::time::timeout(Duration::from_secs(2), pending),
+    );
+    seen.unwrap().unwrap();
+    assert!(
+        matches!(first, Err(Error::OperationTimeout(..))),
+        "{first:?}"
+    );
+    resume.send(()).unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), file.close())
+        .await
+        .unwrap();
+    assert!(matches!(second, Ok(CloseOutcome::Confirmed)), "{second:?}");
+    assert!(matches!(
+        file.close().await,
+        Ok(CloseOutcome::AlreadyClosed)
+    ));
+    share.close().await.unwrap();
+    client.close().await;
+    relay.abort();
+}
 
 #[tokio::test]
 #[ignore = "requires the signed Samba fixture from python/tests/run-samba.sh"]

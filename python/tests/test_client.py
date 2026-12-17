@@ -5,7 +5,7 @@ import os
 import socket
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import UTC
 from pathlib import Path
 from threading import Event
@@ -204,6 +204,20 @@ async def delay_reply(
 
 @unittest.skipUnless(URL and USERNAME and PASSWORD, "requires a Samba share")
 class SambaTests(unittest.TestCase):
+    def test_open_files_do_not_hold_background_cleanup_slots(self):
+        owned = OwnedPaths()
+        path = unique_path()
+        with connect() as client:
+            try:
+                with owned.opened(path, client.open_file(path, "x")):
+                    pass
+                with ExitStack() as files:
+                    for _ in range(65):
+                        files.enter_context(client.open_file(path))
+                    self.assertEqual(client.stat(path).size, 0)
+            finally:
+                owned.remove(client)
+
     def test_sync_file_operations(self):
         owned = OwnedPaths()
         src, dst, child = unique_path(), unique_path(), unique_path()
@@ -569,6 +583,10 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     operation, command, status, expect_disconnect=True
                 )
 
+    @unittest.skipUnless(LOW_CREDITS_URL, "requires an eight-credit Samba share")
+    async def test_unsettled_file_close_retires_connection(self):
+        await self._check_temporary_close("file_close", 7, 0, expect_disconnect=True)
+
     async def _check_temporary_close(
         self, operation, command, status, *, expect_disconnect=False
     ):
@@ -619,7 +637,11 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                     client = await AsyncClient.connect(
                         url, username=USERNAME, password=PASSWORD, operation_timeout=1
                     )
-                    if operation in ("rename", "rename_replace"):
+                    file = None
+                    if operation == "file_close":
+                        file = await client.open_file(src, "r+")
+                        call = file.flush()
+                    elif operation in ("rename", "rename_replace"):
                         call = client.rename(
                             src, dst, replace=operation == "rename_replace"
                         )
@@ -647,6 +669,10 @@ class AsyncSambaTests(unittest.IsolatedAsyncioTestCase):
                         release_business.set()
                         await asyncio.wait_for(opens_held.wait(), 3)
                         await asyncio.wait_for(wait_for_creates(9), 3)
+                        if file is not None:
+                            await asyncio.wait_for(target, 3)
+                            client._client._timeout = 1
+                            target = asyncio.create_task(file.close())
                         with self.assertRaises(SmbError) as expired:
                             await asyncio.wait_for(target, 3)
                         if operation in ("rename", "rename_replace"):

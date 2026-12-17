@@ -73,6 +73,13 @@ pub(crate) enum OpenMode {
     Overwrite,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackgroundCleanup {
+    Disabled,
+    ReserveOnOpen,
+    ReserveOnClose,
+}
+
 /// Access an open of an existing file requests.
 ///
 /// Read access is all that reading the data, its metadata, and its Previous
@@ -185,7 +192,7 @@ impl RuntimeSession {
         let share = Arc::new(self.inner.tree_connect(&target).await?);
         Ok(RuntimeShare {
             inner: share,
-            resource_cleanup: ResourceCleanup::new(),
+            resource_cleanup: Arc::new(ResourceCleanup::new()),
         })
     }
 
@@ -196,7 +203,7 @@ impl RuntimeSession {
 
 pub(crate) struct RuntimeShare {
     inner: Arc<ProtocolShare>,
-    resource_cleanup: ResourceCleanup,
+    resource_cleanup: Arc<ResourceCleanup>,
 }
 
 pub(crate) enum RuntimeResource {
@@ -550,14 +557,14 @@ impl RuntimeShare {
         mode: OpenMode,
         access: FileAccess,
         persistent_timeout_millis: Option<u32>,
-        background_cleanup: bool,
+        background_cleanup: BackgroundCleanup,
         request_deadline: Option<RequestDeadline>,
     ) -> crate::Result<RuntimeFile> {
         let mut args = file_create_args(mode, access);
         args.request_deadline = request_deadline;
         args.options.set_non_directory_file(true);
         if let Some(timeout) = persistent_timeout_millis {
-            if background_cleanup {
+            if background_cleanup != BackgroundCleanup::Disabled {
                 return Err(Error::InvalidArgument(
                     "background cleanup requires a non-durable file".into(),
                 ));
@@ -567,10 +574,27 @@ impl RuntimeShare {
                 smb_dtyp::Guid::generate(),
             ));
         }
-        match self
-            .create_resource(path, &args, background_cleanup)
-            .await?
-        {
+        let resource = match background_cleanup {
+            BackgroundCleanup::Disabled => self.create_resource(path, &args, false).await?,
+            BackgroundCleanup::ReserveOnOpen => self.create_resource(path, &args, true).await?,
+            BackgroundCleanup::ReserveOnClose => {
+                let (resource, cleanup) = self.inner.create_guarded(path, &args).await?;
+                let handle = resource
+                    .handle()
+                    .ok_or_else(|| Error::InvalidState("guarded resource has no handle".into()))?;
+                let releases = self.resource_cleanup.clone();
+                handle.retain_close(cleanup.route_release(move |cleanup, reply| {
+                    match releases.try_reserve() {
+                        Ok(release) => release.submit(cleanup, reply),
+                        // The bounded generation queue will retire the connection
+                        // if it cannot take responsibility for this CLOSE.
+                        Err(_) => cleanup.submit(reply),
+                    }
+                }));
+                resource
+            }
+        };
+        match resource {
             ProtocolResource::File(file) => Ok(RuntimeFile { inner: file }),
             _ => Err(Error::InvalidState(
                 "server returned a non-file resource".into(),

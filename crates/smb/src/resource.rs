@@ -1,9 +1,11 @@
 use std::sync::{Arc, Mutex, PoisonError, atomic::AtomicBool};
 
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use smb_dtyp::SecurityDescriptor;
 use smb_dtyp::binrw_util::prelude::FileTime;
 use smb_fscc::*;
 use smb_msg::*;
+use tokio::sync::oneshot;
 
 use crate::clock::{RequestDeadline, within_request_deadline};
 use crate::{
@@ -451,7 +453,21 @@ struct ResourceGeneration {
     file_id: FileId,
     object: crate::runtime::ObjectToken,
     share: crate::runtime::ObjectToken,
-    retained_close: Mutex<Option<CreateCleanup>>,
+    retained_close: Mutex<Option<RetainedClose>>,
+}
+
+enum RetainedClose {
+    Ready(CreateCleanup),
+    Settling(BackgroundClose),
+}
+
+type BackgroundClose = Shared<BoxFuture<'static, BackgroundCloseResult>>;
+
+#[derive(Clone, Copy)]
+enum BackgroundCloseResult {
+    Confirmed,
+    Stale,
+    Unknown,
 }
 
 impl ResourceGeneration {
@@ -470,6 +486,32 @@ impl ResourceGeneration {
 
     fn belongs_to(&self, share: crate::runtime::ObjectToken) -> bool {
         self.share == share
+    }
+
+    fn begin_retained_close(&self, open: &AtomicBool) -> Option<BackgroundClose> {
+        let mut retained = self
+            .retained_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let settlement = match retained.take()? {
+            RetainedClose::Settling(settlement) => settlement,
+            RetainedClose::Ready(cleanup) => {
+                open.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (reply, result) = oneshot::channel();
+                cleanup.submit(Some(reply));
+                async move {
+                    match result.await {
+                        Ok(Ok(())) => BackgroundCloseResult::Confirmed,
+                        Ok(Err(Error::StaleObject)) => BackgroundCloseResult::Stale,
+                        _ => BackgroundCloseResult::Unknown,
+                    }
+                }
+                .boxed()
+                .shared()
+            }
+        };
+        *retained = Some(RetainedClose::Settling(settlement.clone()));
+        Some(settlement)
     }
 }
 
@@ -561,7 +603,7 @@ impl ResourceHandle {
             .load()
             .retained_close
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(cleanup);
+            .unwrap_or_else(PoisonError::into_inner) = Some(RetainedClose::Ready(cleanup));
     }
 
     /// Returns the name of the resource.
@@ -1073,21 +1115,22 @@ impl ResourceHandle {
     /// A `Result` indicating success or failure.
     #[tracing::instrument(level = "debug", skip_all, fields(name = %self.name))]
     pub async fn close(&self) -> crate::Result<()> {
+        // These tickets target their original tree. Retrying a wait must
+        // observe the same result even if that tree has since been retired.
+        let settlement = self.generation.load().begin_retained_close(&self.open);
+        if let Some(settlement) = settlement {
+            return match settlement.await {
+                BackgroundCloseResult::Confirmed => Ok(()),
+                BackgroundCloseResult::Stale => Err(Error::StaleObject),
+                BackgroundCloseResult::Unknown => Err(Error::OutcomeUnknown),
+            };
+        }
         self.ensure_current().await?;
         if !self.open.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::InvalidState("Resource is already closed".into()));
         }
 
         let generation = self.generation.load_full();
-        let retained = generation
-            .retained_close
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(cleanup) = retained {
-            // Submission transfers ownership before the caller can stop waiting.
-            return cleanup.release().await;
-        }
         tracing::debug!(file_id = ?generation.file_id, "Closing handle");
         Self::send_close(generation.file_id, &self.context, generation.object).await?;
 
