@@ -3,7 +3,7 @@ name = "smb-rs"
 homepage.workspace = true
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.93" # Required by sspi 0.24
 description.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -50,7 +50,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 # rustc upgrades for callers that pin lease_key_salt.
 siphasher = "1"
 
-url = "2.5.0"
+url = "2.5.9"
 byteorder = { version = "1.5.0", optional = true }
 # Lock-free atomic Arc swap used for the set-once channel slot inside
 # SessionAndChannel: avoids an outer RwLock that every encrypt / sign
@@ -58,7 +58,8 @@ byteorder = { version = "1.5.0", optional = true }
 arc-swap = "1"
 
 # APIs
-sspi = { version = "0.21.3", features = ["ring"], default-features = false }
+sspi = { version = "0.24.0", default-features = false }
+secrecy = "0.10"
 zeroize = "1"
 reqwest = { workspace = true, optional = true }
 
@@ -74,7 +75,7 @@ ccm = { version = "0.6", optional = true }
 aead = { version = "0.6", optional = true }
 
 # Compression
-lz4_flex = { version = "0.11", default-features = false, features = [
+lz4_flex = { version = "0.11.6", default-features = false, features = [
     "std",
 ], optional = true }
 
@@ -84,7 +85,7 @@ test-log = { version = "0.2", default-features = false, features = ["trace"] }
 serial_test = "3.2"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "test-util", "time"] }
-serde_json = "1"
+serde_json = "1.0.157"
 smb-tests = { workspace = true }
 
 [[test]]

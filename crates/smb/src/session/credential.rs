@@ -37,7 +37,7 @@ mod tests {
     async fn static_provider_returns_fresh_identity_values() {
         let provider = StaticCredentialProvider::new(sspi::AuthIdentity {
             username: sspi::Username::parse("domain/user").unwrap(),
-            password: sspi::Secret::from("secret".to_owned()),
+            password: "secret".into(),
         });
 
         let first = provider.identity().await.unwrap();
