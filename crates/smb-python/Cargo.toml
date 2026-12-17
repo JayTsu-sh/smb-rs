@@ -2,7 +2,7 @@
 name = "smb-python"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.93" # The extension builds the SMB client.
 license.workspace = true
 publish = false
 

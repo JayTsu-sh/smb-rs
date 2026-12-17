@@ -1446,7 +1446,7 @@ mod live_credit_rollback {
         let session = conn
             .authenticate(sspi::AuthIdentity {
                 username: sspi::Username::parse(&format!("{domain}\\{user}")).unwrap(),
-                password: sspi::Secret::from(password),
+                password: password.into(),
             })
             .await
             .unwrap();
