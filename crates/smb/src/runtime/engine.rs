@@ -1274,6 +1274,7 @@ async fn owner_task(
             admission_rx.close();
             operation_rx.close();
             compound_rx.close();
+            orphan_close_rx.close();
             fail_waiting_admissions(&mut admission_rx, RuntimeError::Closed).await;
             fail_waiting_operations(&mut operation_rx, RuntimeError::Closed).await;
             fail_waiting_compounds(&mut compound_rx, RuntimeError::Closed).await;
@@ -1456,11 +1457,13 @@ async fn owner_task(
                 fatal = Some(RuntimeError::Transport("abandoned-create-close-backpressure"));
                 break;
             },
-            Some(result) = orphan_close_results.next(), if close_request.is_none() && !orphan_close_results.is_empty() => {
+            Some(result) = orphan_close_results.next(), if !orphan_close_results.is_empty() => {
                 if let Err(error) = result {
                     tracing::warn!(?error, "unable to confirm CLOSE for an abandoned CREATE");
-                    fatal = Some(RuntimeError::Transport("abandoned-create-close"));
-                    break;
+                    if close_request.is_none() {
+                        fatal = Some(RuntimeError::Transport("abandoned-create-close"));
+                        break;
+                    }
                 }
             },
             command = control_rx.recv(),
@@ -1743,6 +1746,23 @@ async fn owner_task(
         }
     }
 
+    if let Some(active) = active_write.as_mut() {
+        let bytes = active.take_progress();
+        if bytes > 0 {
+            process_io(
+                IoEvent::WriteProgress {
+                    key: active.key,
+                    bytes,
+                },
+                clock.now(),
+                &mut authority,
+                &event_tx,
+                config.emit_events,
+                &mut fatal,
+            )
+            .await;
+        }
+    }
     let published_reason =
         publish_shutdown_reason(&shutdown_reason, fatal.as_ref(), close_request.is_some());
     let terminal_error = fatal.clone().unwrap_or_else(|| published_reason.clone());
@@ -1750,6 +1770,7 @@ async fn owner_task(
     admission_rx.close();
     operation_rx.close();
     compound_rx.close();
+    drop(orphan_close_rx);
     drop(read);
     drop(write);
     inbound_cancellation.cancel();
@@ -1798,6 +1819,9 @@ async fn owner_task(
             let _ = terminal.send(Err(terminal_error.clone()));
         }
     }
+    // The last wire response can end the owner loop before the forwarder
+    // sees it. All acknowledgement and terminal senders are now settled.
+    while orphan_close_results.next().await.is_some() {}
 
     let close_deadline = close_request
         .as_ref()
@@ -1806,7 +1830,13 @@ async fn owner_task(
         if write_panicked {
             (0, 1, false)
         } else {
-            finish_active_write(active_write.take(), clock.as_ref(), close_deadline).await
+            finish_active_write(
+                active_write.take(),
+                clock.as_ref(),
+                close_deadline,
+                fatal.is_some(),
+            )
+            .await
         }
     };
     let finish_preparations = async {
@@ -1879,10 +1909,17 @@ async fn finish_active_write(
     active_write: Option<ActiveWrite>,
     clock: &dyn Clock,
     deadline: Option<MonotonicTime>,
+    transport_failed: bool,
 ) -> (usize, usize, bool) {
     let Some(mut active_write) = active_write else {
         return (1, 0, false);
     };
+    if transport_failed {
+        // A fatal generation cannot safely finish a partial frame. Drop its
+        // transport even when no explicit close supplied a deadline.
+        let (joined, failed) = stop_active_write(active_write).await;
+        return (joined, failed, false);
+    }
     let sleep = async {
         match deadline {
             Some(deadline) => clock.sleep_until(deadline).await,
@@ -1895,14 +1932,19 @@ async fn finish_active_write(
             if result.is_ok() { (1, 0, false) } else { (0, 1, false) }
         }
         _ = &mut sleep => {
-            // Shutdown has cancelled the frame. A pending transform must
-            // still join its blocking crypto before dropping the writer.
-            if active_write.preparing.load(Ordering::Relaxed) && active_write.future.await.is_ok() {
-                (1, 0, true)
-            } else {
-                (0, 1, true)
-            }
+            let (joined, failed) = stop_active_write(active_write).await;
+            (joined, failed, true)
         }
+    }
+}
+
+async fn stop_active_write(active_write: ActiveWrite) -> (usize, usize) {
+    // Cancellation was sent before teardown. A pending transform must still
+    // join its blocking work, then the writer observes cancellation before I/O.
+    if active_write.preparing.load(Ordering::Relaxed) && active_write.future.await.is_ok() {
+        (1, 0)
+    } else {
+        (0, 1)
     }
 }
 
@@ -4728,6 +4770,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_close_settles_retained_close_result() {
+        for reply_arrives in [true, false] {
+            let (server, clock, handle, mut events) = test_runtime();
+            let session = handle
+                .create_object(handle.connection_object(), ObjectKind::Session, None)
+                .await
+                .unwrap();
+            let share = handle
+                .create_object(session, ObjectKind::Share, None)
+                .await
+                .unwrap();
+            let mut request = create_operation().into_outgoing();
+            request.guard_create = true;
+            request.message.header.session_id = 5;
+            request.message.header.tree_id = 3.into();
+            let create = handle
+                .submit_operation(
+                    TypedOperation::any_status(request).with_dependency(share),
+                    None,
+                )
+                .await
+                .unwrap();
+            let create_key = create.key;
+            wait_for_write(&mut events, create_key).await;
+            server.push_server_frame(handle_response(
+                create_key.message_id,
+                smb_msg::Command::Create,
+                89,
+            ));
+            let opened = create.completion().await.unwrap();
+            let (reply, settlement) = oneshot::channel();
+            opened.response.create_cleanup.submit(Some(reply));
+            let close_key = RequestKey::new(create_key.generation, create_key.message_id + 1);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                wait_for_write(&mut events, close_key),
+            )
+            .await
+            .expect("cleanup CLOSE must reach the transport");
+
+            let deadline = clock.now().saturating_add(Duration::from_secs(1));
+            let mut close = std::pin::pin!(handle.close(deadline));
+            assert!(futures_util::poll!(&mut close).is_pending());
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle.shutdown_reason().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if reply_arrives {
+                server.push_server_frame(handle_response(
+                    close_key.message_id,
+                    smb_msg::Command::Close,
+                    60,
+                ));
+            } else {
+                clock.advance_to(deadline).await.unwrap();
+            }
+
+            let report = close.await.unwrap();
+            assert_eq!(report.timed_out, !reply_arrives);
+            assert_eq!(report.unresolved_requests, usize::from(!reply_arrives));
+            let result = settlement
+                .await
+                .expect("owner did not forward the CLOSE result");
+            if reply_arrives {
+                result.expect("server confirmed CLOSE during the drain");
+            } else {
+                assert!(
+                    matches!(result, Err(crate::Error::OutcomeUnknown)),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    fn handle_response(message_id: u64, command: smb_msg::Command, size: u16) -> Bytes {
+        let mut encoded = echo_response(message_id).to_vec();
+        encoded.resize(SMB2_HEADER_SIZE + usize::from(size & !1), 0);
+        set_wire_command(&mut encoded, command);
+        encoded[36..40].copy_from_slice(&3_u32.to_le_bytes());
+        encoded[40..48].copy_from_slice(&5_u64.to_le_bytes());
+        encoded[SMB2_HEADER_SIZE..SMB2_HEADER_SIZE + 2].copy_from_slice(&size.to_le_bytes());
+        Bytes::from(encoded)
+    }
+
+    #[tokio::test]
     async fn explicit_close_keeps_reader_alive_for_a_cancelled_sent_request() {
         let (server, clock, handle, mut events) = test_runtime();
         let ticket = handle
@@ -5635,6 +5765,50 @@ mod tests {
 
     #[cfg(feature = "sign_cmac_rustcrypto")]
     #[tokio::test]
+    async fn preparation_panic_retires_a_stalled_partial_write() {
+        let clock = Arc::new(ManualClock::new());
+        let executor = BoundedCryptoExecutor::new(1)
+            .with_start_hook(|| panic!("test signing worker panicked"));
+        let wire = Arc::new(WirePipeline::with_test_signer(executor, 5).await);
+        let gate = GateControl::new();
+        let transport = Box::new(GatedTransport {
+            read: Box::new(PendingRead),
+            control: gate.clone(),
+            progress_before_release: true,
+        });
+        let (handle, _events) = start_generation_with_wire(transport, clock, config(), wire);
+        let create = handle
+            .submit_operation(create_operation(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), gate.progressed.notified())
+            .await
+            .unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(
+                handle
+                    .submit_operation(offloaded_signed_write(), None)
+                    .await
+                    .is_err()
+            );
+            handle.exited().await
+        })
+        .await
+        .expect("fatal shutdown must not wait for the stalled transport");
+        assert_eq!(
+            exit.cause,
+            GenerationExitCause::Transport(RuntimeError::PreparationWorkerFailed)
+        );
+        assert_eq!(exit.report.failed_preparations, 1);
+        assert!(matches!(
+            create.completion().await,
+            Err(RuntimeError::Terminal(TerminalOutcome::OutcomeUnknown))
+        ));
+        assert!(gate.frames.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "sign_cmac_rustcrypto")]
+    #[tokio::test]
     async fn expired_request_does_not_hide_a_preparation_panic() {
         let clock = Arc::new(ManualClock::new());
         let started = Arc::new(Notify::new());
@@ -5800,8 +5974,12 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("compound signing did not start"),
         }
         cancellation.cancel();
-        let mut close =
-            std::pin::pin!(finish_active_write(Some(active), &clock, Some(clock.now())));
+        let mut close = std::pin::pin!(finish_active_write(
+            Some(active),
+            &clock,
+            Some(clock.now()),
+            false
+        ));
         let still_joining = futures_util::poll!(&mut close).is_pending();
         release.send(()).unwrap();
         assert!(still_joining);
