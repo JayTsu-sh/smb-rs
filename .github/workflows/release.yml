@@ -12,7 +12,7 @@ jobs:
     if: github.repository == 'JayTsu-sh/smb-rs'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -30,10 +30,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo install cargo-audit --locked
       - run: cargo audit
 
@@ -48,10 +48,10 @@ jobs:
       python: ${{ steps.check.outputs.publish_pypi }}
       rust: ${{ steps.check.outputs.publish_crate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: immutable-release
           path: dist
@@ -60,7 +60,7 @@ jobs:
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           python3 -B scripts/registry.py check --version "${GITHUB_REF_NAME#v}" --artifacts dist
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: |
             dist/*.whl
@@ -76,7 +76,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: immutable-release
           path: dist
@@ -84,7 +84,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           mkdir python-dist
           cp dist/*.whl dist/*.tar.gz python-dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: python-dist/
 
@@ -97,27 +97,20 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: immutable-release
           path: dist
       - run: cd dist && sha256sum -c SHA256SUMS
       - name: Obtain short-lived crates.io credentials
-        if: vars.CRATE_BOOTSTRAP_TAG != github.ref_name || github.ref_name != 'v0.14.0'
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
       - name: Publish using Trusted Publishing
-        if: vars.CRATE_BOOTSTRAP_TAG != github.ref_name || github.ref_name != 'v0.14.0'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: python3 -B scripts/registry.py publish-crates --version "${GITHUB_REF_NAME#v}" --artifacts dist
-      - name: Bootstrap new crate names (explicit first tag only)
-        if: vars.CRATE_BOOTSTRAP_TAG == github.ref_name && github.ref_name == 'v0.14.0'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: python3 -B scripts/registry.py publish-crates --version "${GITHUB_REF_NAME#v}" --artifacts dist
 
   verify:
@@ -127,10 +120,10 @@ jobs:
           !contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: immutable-release
           path: dist
